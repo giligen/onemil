@@ -1803,6 +1803,7 @@ class HodBreakEngine:
                 logger.error(f"{self.tag} {sym}: safety-net OCO re-place at {broker_qty} sh failed: {e} — StopMonitor still holds the stop")
             pos.tp_leg_id = tp_id; pos.sl_leg_id = sl_id
             self._update_pattern_data(pos, tp_leg_id=tp_id, sl_leg_id=sl_id)
+            self._write_legs_to_live_order(sym, pos, tp_id, sl_id)
         if self.stop_monitor is not None:
             try:
                 self.stop_monitor.add_watch(symbol=sym, stop_price=pos.stop, shares=broker_qty, tp_leg_id=pos.tp_leg_id or '', sl_leg_id=pos.sl_leg_id or '',
@@ -1811,6 +1812,28 @@ class HodBreakEngine:
             except Exception as e:
                 logger.error(f"{self.tag} {sym}: StopMonitor watch resize to {broker_qty} failed — UNMANAGED remainder: {e}")
                 self._notify(f"{self.tag} ERROR {sym} watch resize failed — UNMANAGED remainder: {e}")
+
+    def _write_legs_to_live_order(self, sym: str, pos: 'Position', tp_id: str, sl_id: str) -> bool:
+        """Write re-placed safety-net leg ids into the tracked resting order of `sym` when it belongs to `pos` (same
+        trade_id or order_id), so the next fill cancels the LIVE legs, not the dead pre-resize ones (2026-11-30 FLY:
+        the 48-sh OCO survived a 73-sh top-up). Persists the live-orders state. Returns whether a live order was
+        updated; False when there is no candidate / no live order / it is another trade's. Never raises."""
+        try:
+            cand = self.candidates.get(sym)
+            lo = cand.live_order if cand is not None else None
+            if not lo:
+                return False
+            same_trade = pos.trade_id is not None and lo.get('trade_id') == pos.trade_id
+            if not (same_trade or (pos.order_id and lo.get('order_id') == pos.order_id)):
+                return False
+            lo['tp_leg_id'] = tp_id; lo['sl_leg_id'] = sl_id
+            logger.info(f"{self.tag} {sym}: resting order {lo.get('order_id')} now carries the resized safety-net legs "
+                        f"(tp {(tp_id or '-')[:8]}, sl {(sl_id or '-')[:8]})")
+            self._persist_live_orders()
+            return True
+        except Exception as e:
+            logger.warning(f"{self.tag} {sym}: could not write the resized safety-net legs to the resting order ({e})")
+            return False
 
     def _reconcile_positions_to_broker(self, force: bool = False) -> None:
         """Every BROKER_RECONCILE_S (and unthrottled before the 15:55 flatten): (1) registry qty == broker qty for
@@ -2160,7 +2183,19 @@ class HodBreakEngine:
         # is submitted: Alpaca keeps the cancelled legs' qty in held_for_orders until the cancel settles (10/15 QCMU:
         # "available 2, held 58" -> replacement rejected, position unprotected). A leg that FILLED meanwhile is a real
         # exit: it is booked and no replacement is placed (the shares are gone).
-        sold = self._cancel_and_settle_safety_net(sym, (lo.get('tp_leg_id'), lo.get('sl_leg_id')))
+        legs = [(lo.get('tp_leg_id'), 'target'), (lo.get('sl_leg_id'), 'stop')]
+        cur_pos = self.positions.get(sym)
+        if cur_pos is not None and cur_pos.trade_id is not None and cur_pos.trade_id == lo.get('trade_id'):
+            pos_pair = (cur_pos.tp_leg_id, cur_pos.sl_leg_id)
+            if {x for x in pos_pair if x} != {x for x in (lo.get('tp_leg_id'), lo.get('sl_leg_id')) if x}:
+                logger.warning(f"{self.tag} {sym}: resting order carried stale safety-net ids {(lo.get('tp_leg_id'), lo.get('sl_leg_id'))} — "
+                               f"registry has {pos_pair}; cancelling both before the {filled_qty}-sh replacement")
+            legs += [(cur_pos.tp_leg_id, 'target'), (cur_pos.sl_leg_id, 'stop')]
+        seen = set(); union = []
+        for lid, reason in legs:
+            if lid and lid not in seen:
+                seen.add(lid); union.append((lid, reason))
+        sold = self._cancel_and_settle_safety_net(sym, union)
         if sold:
             self._book_settled_exit(sym, lo, sold, filled_qty)
             return
@@ -2246,7 +2281,12 @@ class HodBreakEngine:
         nothing sold, else `(leg_id, status_dict, reason)` of the first leg that sold shares (reason 'target' for the
         TP leg, 'stop' for the SL leg). A leg still not terminal at the deadline is a WARNING: the replacement is then
         attempted anyway (and retried), never silently skipped."""
-        legs = [(lid, reason) for lid, reason in zip(legs, ('target', 'stop')) if lid]
+        # `legs` = iterable of (leg_id, reason) pairs (the 2026-11-30 union of the resting order's and the registry's legs);
+        # a bare 2-tuple of ids (tp, sl) is still accepted.
+        legs = list(legs)
+        if not all(isinstance(x, (tuple, list)) for x in legs):
+            legs = list(zip(legs, ('target', 'stop')))
+        legs = [(lid, reason) for lid, reason in legs if lid]
         for lid, _ in legs:
             try: self.alpaca.cancel_order(lid)
             except Exception as e: logger.error(f"{self.tag} {sym}: could not cancel the stale safety-net leg {lid}: {e}")
@@ -2334,17 +2374,17 @@ class HodBreakEngine:
             time.sleep(self.oco_retry_delay_s)
             tp_id, sl_id, err = self._submit_safety_net_once(sym, qty, target, sl_px, final=True)
             if not sl_id:
-                cov = self._adopt_exit_coverage_stop(sym, err)
+                cov = self._adopt_exit_coverage_stop(sym, err, qty)
                 if cov:
                     return '', cov
                 logger.error(f"{self.tag} {sym}: safety-net placement for {qty} sh FAILED twice ({err or 'no stop leg id'}) — position has NO broker-side stop")
                 self._notify(f"{self.tag} ERROR SL {sym} — UNPROTECTED POSITION {qty} sh: {err or 'no stop leg id'}")
         return tp_id, sl_id
 
-    def _adopt_exit_coverage_stop(self, sym: str, err: str) -> str:
+    def _adopt_exit_coverage_stop(self, sym: str, err: str, qty: int = 0) -> str:
         """When the safety net was rejected as 'insufficient qty' (40310000) the shares are held by another live sell: if
         that is StopMonitor's exit-coverage stop (the watch's sl_leg_id, a live stop/stop_limit) return its id so the
-        caller adopts it as the SL leg; else ''. Any lookup failure returns '' (today's ERROR path, with a WARNING)."""
+        caller adopts it as the SL leg; else ''. `qty` = shares being protected (a smaller leg is flagged in the WARNING). Any lookup failure returns '' (today's ERROR path, with a WARNING)."""
         if self.stop_monitor is None or not ('40310000' in (err or '') or 'insufficient qty' in (err or '').lower()):
             return ''
         try:
@@ -2355,8 +2395,11 @@ class HodBreakEngine:
             st = self.alpaca.get_order(cov) or {}
             if str(st.get('status') or '').lower() in ('new', 'accepted', 'pending_new', 'held') \
                     and str(st.get('type') or '').lower() in ('stop', 'stop_limit'):
+                leg_qty = int(float(st.get('qty') or 0))
+                px = st.get('stop_price') or st.get('stop')      # AlpacaClient.get_order has no top-level stop price (only legs[]) -> usually None
+                partial = f" — covers {leg_qty}/{qty} sh — exit coverage places the remainder" if 0 < leg_qty < qty else ''
                 logger.warning(f"{self.tag} {sym}: safety net not placed — the shares are held by exit-coverage stop {cov[:8]} "
-                                f"@ {st.get('stop_price')}; adopting it as the SL leg")
+                                f"@ {px}; adopting it as the SL leg{partial}")
                 return cov
         except Exception as e:
             logger.warning(f"{self.tag} {sym}: could not verify an exit-coverage stop holding the shares ({e}) — treating the safety net as failed")
