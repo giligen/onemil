@@ -456,6 +456,14 @@ def _no_sleep(monkeypatch):
     monkeypatch.setattr(tom, '_sleep', lambda s: None)
 
 
+@pytest.fixture(autouse=True)
+def _real_closing_auction(monkeypatch):
+    """These tests pin the sleeve against a REAL closing auction (QQQ enters MOC). 2026-11-30: on the paper
+    endpoint `moc_reliable_symbols()` is () because the paper OMS never crosses CLS orders; the paper path is
+    covered by tests/test_tom_sleeve_paper_moc_20261130.py, this module keeps the auction-path pins."""
+    monkeypatch.setattr(tom, 'moc_reliable_symbols', lambda client: tom.MOC_RELIABLE_SYMBOLS)
+
+
 def test_expired_exit_id_is_resubmitted_as_r1(tmp_path):
     ledger = _qqq_held_ledger(tmp_path, 'expired')
     a = make_alpaca(open_positions=[{'symbol': 'QQQ', 'qty': 26}])

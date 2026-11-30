@@ -101,6 +101,7 @@ WINDOW_END = dtime(15, 55)
 # it is proven to work for; the other two use the fallback marketable-limit leg in LATE_WINDOW.
 MOC_RELIABLE_SYMBOLS = ('QQQ',)
 FALLBACK_LIMIT_SYMBOLS = ('SPY', 'IWM')
+UNREENTERED_MAX_AGE_DAYS = 35  # an entry owed from an older month is dead by definition
 LATE_WINDOW_START = dtime(15, 57)
 LATE_WINDOW_END = dtime(15, 59)
 FALLBACK_LIMIT_BUFFER = 0.003  # marketable cushion (30 bps) over the latest trade so the DAY limit crosses the spread
@@ -378,8 +379,9 @@ def submit_fallback_limit_buy_order(alpaca_client: AlpacaClient, symbol: str, qt
     expiry; a plain marketable DAY order submitted in LATE_WINDOW sidesteps the auction entirely
     while still filling within ~1-2 minutes of the close.
     """
-    if symbol not in FALLBACK_LIMIT_SYMBOLS:
-        raise ValueError(f"fallback limit entry is only for {FALLBACK_LIMIT_SYMBOLS}, not {symbol!r}")
+    # MOC_RELIABLE_SYMBOLS joins on the paper endpoint, where moc_reliable_symbols() is () and QQQ enters here too.
+    if symbol not in FALLBACK_LIMIT_SYMBOLS + MOC_RELIABLE_SYMBOLS:
+        raise ValueError(f"fallback limit entry is only for {FALLBACK_LIMIT_SYMBOLS + MOC_RELIABLE_SYMBOLS}, not {symbol!r}")
     if not client_order_id.startswith('tom-'):
         raise ValueError(f"refusing to submit a non-tom client_order_id: {client_order_id!r}")
     if price is None or price <= 0:
@@ -502,7 +504,20 @@ def chain_state(alpaca_client: AlpacaClient, base: str, ledger_rows: List[Dict],
     return dead
 
 
-def is_live_cls(st: Dict, ledger_rows: List[Dict]) -> bool:
+def moc_reliable_symbols(alpaca_client) -> tuple:
+    """Symbols whose entry may use a MOC/CLS order on this endpoint. The PAPER OMS has no closing auction
+    (QQQ MOC expired 10/5, 10/6, 11/30; unfilled 10/30), so on paper this is () and every symbol enters
+    on the 15:58 fallback; otherwise MOC_RELIABLE_SYMBOLS. A client without `is_paper` is treated as live
+    (getattr default False): the safe side, because assert_paper_account refuses to run on a client
+    that is not paper, so a real run never reaches here without the attribute set."""
+    if getattr(alpaca_client, 'is_paper', False):
+        logger.warning("tom_sleeve: paper OMS has no closing auction (QQQ MOC expired 10/5, 10/6, 11/30; "
+                       "unfilled 10/30) — entries use the 15:58 ET fallback for every symbol on this endpoint")
+        return ()
+    return MOC_RELIABLE_SYMBOLS
+
+
+def is_live_cls(st: Dict, ledger_rows: List[Dict], moc_symbols: tuple = MOC_RELIABLE_SYMBOLS) -> bool:
     """True iff the live order in chain state `st` is a CLS (MOC) order, which can only fill at the 16:00
     cross and must never be cancelled by the 15:58 late fallback (2026-11-04 incident: the fallback turned
     every live MOC into a 15:58 market order). Reads the broker's time_in_force; only if the API object
@@ -514,7 +529,7 @@ def is_live_cls(st: Dict, ledger_rows: List[Dict]) -> bool:
     sym = coid.split('-')[2] if coid.count('-') >= 3 else ''
     row = next((r for r in ledger_rows if r.get('client_order_id') == coid and r.get('action') in _ORDER_ACTIONS), None)
     inferred = False
-    if sym in MOC_RELIABLE_SYMBOLS and not coid.endswith('-mkt') and row and row.get('timestamp_utc'):
+    if sym in moc_symbols and not coid.endswith('-mkt') and row and row.get('timestamp_utc'):
         try:
             ts = datetime.fromisoformat(row['timestamp_utc'])
             inferred = in_action_window(ts.astimezone(ET))
@@ -727,15 +742,16 @@ def run(alpaca_client: AlpacaClient, notifier: Optional[TelegramNotifier], now_u
             logger.error(f"tom_sleeve: get_latest_trades failed, cannot size entries: {e}")
             return f"{today} entry day — price fetch failed, no orders sent ({e})"
 
+        moc_symbols = moc_reliable_symbols(alpaca_client)
         for symbol in SYMBOLS:
-            is_moc = symbol in MOC_RELIABLE_SYMBOLS
+            is_moc = symbol in moc_symbols
             coid = _client_order_id(today, symbol, 'in')
             st = chain_state(alpaca_client, coid, ledger_rows, open_orders, open_tifs)
             if st['state'] == 'filled':
                 logger.info(f"tom_sleeve: {st['coid']} filled — skip (idempotent)")
                 continue
             if st['state'] == 'live':
-                if late_window and not st['coid'].endswith('-mkt') and is_live_cls(st, ledger_rows):
+                if late_window and not st['coid'].endswith('-mkt') and is_live_cls(st, ledger_rows, moc_symbols):
                     logger.info(f"tom_sleeve: {st['coid']} MOC live — fills at the close, left alone")
                 elif late_window and not st['coid'].endswith('-mkt'):
                     line = _late_replace(alpaca_client, notifier, st, symbol, 'in', None, today, now_utc,
@@ -822,6 +838,10 @@ def _unreentered_entries(ledger_rows: List[Dict], today: date) -> Dict[str, str]
     for r in ledger_rows:
         if (r.get('action') == 'entry_fillcheck' and r.get('status') != 'filled'
                 and r['symbol'] not in held and _to_date(r['date']) < today):
+            if (today - _to_date(r['date'])).days > UNREENTERED_MAX_AGE_DAYS:
+                logger.debug(f"tom_sleeve: {r['symbol']} entry owed since {r['date']} is older than "
+                             f"{UNREENTERED_MAX_AGE_DAYS} days — dead, not reported")
+                continue
             out[r['symbol']] = r['date']
     return out
 
