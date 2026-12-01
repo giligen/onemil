@@ -36,7 +36,10 @@ entry lesson: "replace returns a NEW order id AND a new random client_order_id
 — our prefix is lost"). To keep the `orb-tp-<sym>-<yyyymmdd>` naming rule 7's
 boot reconciliation depends on, every replace call in this module explicitly
 passes `client_order_id` (ReplaceOrderRequest supports it) rather than
-letting Alpaca mint a random one. Every caller of `reprice_target` MUST persist
+letting Alpaca mint a random one. The id carries a millisecond suffix
+(`orb-tp-<sym>-<yyyymmdd>-<epoch_ms>`, capped at Alpaca's 48 chars) because
+Alpaca rejects a repeated client_order_id (40010001): 2026-12-01 MSTX's second
+same-day reprice reused the day form and fell back to a market sell. Every caller of `reprice_target` MUST persist
 the returned `new_leg_id` as the position's current TP-leg id (both
 `OpenPosition.tp_leg_id` and `StopMonitor`'s `WatchEntry.tp_leg_id` via
 `StopMonitor.mark_target_resting`) — a stale id makes the next cancel a no-op
@@ -161,7 +164,10 @@ def reprice_target(
             f"since the last move) — keeping the old resting TP"
         )
         return RestResult(RestOutcome.RATE_LIMITED, detail="rate limited")
-    coid = target_client_order_id(symbol, datetime.fromtimestamp(now, tz=timezone.utc))
+    coid = (
+        f"{target_client_order_id(symbol, datetime.fromtimestamp(now, tz=timezone.utc))}"
+        f"-{int(now * 1000)}"
+    )[:48]
     try:
         result = alpaca.replace_order_limit_price(
             tp_leg_id, target_price, client_order_id=coid,

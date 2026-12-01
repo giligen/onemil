@@ -985,3 +985,63 @@ class TestPartialFillThenEodFlatten:
         engine._poll_target_fills()
 
         assert pos.shares == 140
+
+
+# =============================================================================
+# 2026-12-01 MSTX: a second same-day reprice reused the day-form client id and
+# Alpaca rejected it (40010001). Spec docs/orb_target_coid_unique_20261201.md.
+# =============================================================================
+
+class _UniqueCoidBroker:
+    """Fake broker that, like Alpaca, refuses a client_order_id it has seen."""
+
+    def __init__(self):
+        self.seen = set()
+        self.n = 0
+
+    def replace_order_limit_price(self, order_id, new_limit_price, client_order_id=None):
+        if client_order_id in self.seen:
+            raise Exception('{"code":40010001,"message":"client_order_id must be unique"}')
+        self.seen.add(client_order_id)
+        self.n += 1
+        return {'id': f'leg-{self.n}'}
+
+
+class TestRepriceUniqueClientOrderId:
+    T0 = datetime(2026, 12, 1, 14, 36, tzinfo=timezone.utc).timestamp()
+
+    def test_two_same_day_reprices_get_different_prefixed_ids(self):
+        alpaca = MagicMock(spec=AlpacaClient)
+        alpaca.replace_order_limit_price.return_value = {'id': 'new'}
+        reprice_target(alpaca, 'MSTX', 'leg-0', 4.79, last_replace_ts=0.0, now_ts=self.T0, force_first=True)
+        reprice_target(alpaca, 'MSTX', 'leg-1', 4.76, last_replace_ts=self.T0, now_ts=self.T0 + 59)
+        ids = [c.kwargs['client_order_id'] for c in alpaca.replace_order_limit_price.call_args_list]
+        assert len(ids) == 2 and ids[0] != ids[1]
+        for coid in ids:
+            assert coid.startswith('orb-tp-MSTX-20261201-')
+            assert len(coid) <= 48
+
+    def test_duplicate_rejecting_broker_second_reprice_rests(self):
+        broker = _UniqueCoidBroker()
+        first = reprice_target(broker, 'MSTX', 'leg-0', 4.79, last_replace_ts=0.0, now_ts=self.T0, force_first=True)
+        second = reprice_target(broker, 'MSTX', first.new_leg_id, 4.76,
+                                last_replace_ts=self.T0, now_ts=self.T0 + 59)
+        assert first.outcome == RestOutcome.RESTED
+        assert second.outcome == RestOutcome.RESTED
+        assert second.new_leg_id == 'leg-2'
+
+    def test_orphan_sweep_treats_suffixed_form_like_day_form(self):
+        coid = 'orb-tp-KOLD-20260929-1764600000000'
+        alpaca = MagicMock(spec=AlpacaClient)
+        orders = [{'id': 'o1', 'symbol': 'KOLD', 'client_order_id': coid}]
+        result = reconcile_orphan_targets(alpaca, open_symbols_with_target=set(), all_open_orders=orders)
+        assert result['orphans_cancelled'] == [coid]
+        alpaca.cancel_order.assert_called_once_with('o1')
+        alpaca2 = MagicMock(spec=AlpacaClient)
+        kept = reconcile_orphan_targets(alpaca2, open_symbols_with_target={'KOLD'}, all_open_orders=orders)
+        assert kept['orphans_cancelled'] == []
+        alpaca2.cancel_order.assert_not_called()
+
+    def test_day_form_family_name_unchanged(self):
+        as_of = datetime(2026, 9, 29, 14, 0, tzinfo=timezone.utc)
+        assert target_client_order_id('KOLD', as_of) == 'orb-tp-KOLD-20260929'
