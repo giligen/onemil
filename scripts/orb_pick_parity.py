@@ -252,7 +252,8 @@ def live_ranks(live: Dict) -> Dict[str, int]:
     return {sym: i + 1 for i, sym in enumerate(sorted(final | set(scored), key=key))}
 
 
-def _reclassify_slot_displaced(bt_only: Dict[str, Dict], live: Dict, live_only_names: List[str]) -> None:
+def _reclassify_slot_displaced(bt_only: Dict[str, Dict], live: Dict, live_only_names: List[str],
+                               bt_ranked: Optional[List[str]] = None) -> None:
     """In place: a `bt_only` name that would be `unexplained` ("ranged live, not in the live final top-K") becomes
     `slot_displaced` when its live rank r satisfies K < r <= K + n, K = live final size and n = the number of live-final
     names with no BT feature row (`universe_live_only`): each such name burns exactly one slot the BT gave to a BT name.
@@ -260,11 +261,24 @@ def _reclassify_slot_displaced(bt_only: Dict[str, Dict], live: Dict, live_only_n
     if not live_only_names:
         return
     k, ranks = len(live["final"]), live_ranks(live)
+    n = len(live_only_names)
+    bt_ranked = list(bt_ranked or [])
+    # 2026-12-01 (11/24 SKDD): a preplaced name the reconcile cancelled has NO production `ORB SCORED` line, so its live
+    # rank is unknown. Set form of the same rule: the live final set minus the live-only names IS the BT top-(K-n), and the
+    # name is one of the BT ranks K-n+1..K -> the live-only names took exactly its slot.
+    prefix, tail = set(bt_ranked[:max(k - n, 0)]), bt_ranked[max(k - n, 0):k]
+    prefix_match = bool(bt_ranked) and (set(live["final"]) - set(live_only_names)) == prefix
     for s, d in bt_only.items():
         r = ranks.get(s)
-        if d["reason"] == "unexplained" and d["detail"] == NOT_IN_TOPK_DETAIL and r is not None and k < r <= k + len(live_only_names):
+        if d["reason"] != "unexplained" or d["detail"] != NOT_IN_TOPK_DETAIL:
+            continue
+        if r is not None and k < r <= k + n:
             d.update(reason="slot_displaced",
                      detail=f"live rank {r} > K={k}: displaced by live-only {sorted(live_only_names)} (no BT feature row)")
+        elif r is None and prefix_match and s in tail:
+            d.update(reason="slot_displaced",
+                     detail=f"live rank unknown (no production score: cancelled by the reconcile); live final minus live-only "
+                            f"{sorted(live_only_names)} equals the BT top-{k - n} and {s} is BT #{bt_ranked.index(s) + 1}")
 
 
 def compare(day: str, bt: Optional[Dict], live: Dict, fills: Dict[str, Dict], book: Optional[Dict[str, Dict]] = None,
@@ -307,7 +321,7 @@ def compare(day: str, bt: Optional[Dict], live: Dict, fills: Dict[str, Dict], bo
         if lc and abs(lc[0] - bt["comp"][s][0]) > COMP_TOL:
             diffs.append(_shared_drift(s, live, bt, ts_ok, ts_detail))
     bt_only = {s: _bt_only_reason(s, live, bt, ts_ok, ts_detail) for s in sorted(B - L)}
-    _reclassify_slot_displaced(bt_only, live, [s for s in sorted(L - B) if s not in bt["day_symbols"]])
+    _reclassify_slot_displaced(bt_only, live, [s for s in sorted(L - B) if s not in bt["day_symbols"]], bt["ranked"])
     diffs.extend(bt_only.values())
     for s in sorted(L - B):
         if s not in bt["day_symbols"]:
