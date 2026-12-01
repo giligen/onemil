@@ -19,7 +19,7 @@ Validated 2026-04-18 through defended pipeline backtest.
 """
 from __future__ import annotations
 
-from typing import Dict, List, Optional
+from typing import Dict, Iterable, List, Optional
 
 
 # ---------------------------------------------------------------------------
@@ -154,10 +154,32 @@ def symbol_super_group(symbol: str) -> Optional[str]:
     return None
 
 
+def _seed_taken(taken: Iterable[str], by_family: bool, by_super_group: bool):
+    """Return (seen_fam, seen_sup, holder_fam, holder_sup) pre-populated from `taken`.
+
+    Only the dimensions that are switched on are seeded. The holder maps record
+    which symbol first claimed each family / super-group (for `dedup_dropped`).
+    """
+    seen_fam, seen_sup = set(), set()
+    holder_fam: Dict[str, str] = {}
+    holder_sup: Dict[str, str] = {}
+    for sym in taken:
+        fam = symbol_family(sym) if by_family else None
+        sup = symbol_super_group(sym) if by_super_group else None
+        if fam is not None:
+            seen_fam.add(fam)
+            holder_fam.setdefault(fam, sym)
+        if sup is not None:
+            seen_sup.add(sup)
+            holder_sup.setdefault(sup, sym)
+    return seen_fam, seen_sup, holder_fam, holder_sup
+
+
 def dedup_candidates(ranked_symbols: List[str],
                      max_keep: int,
                      by_family: bool = True,
-                     by_super_group: bool = True) -> List[str]:
+                     by_super_group: bool = True,
+                     taken: Iterable[str] = ()) -> List[str]:
     """Walk a ranked list, keeping at most 1 per family AND 1 per super-group.
 
     Args:
@@ -165,6 +187,11 @@ def dedup_candidates(ranked_symbols: List[str],
         max_keep: stop after this many kept.
         by_family: if True, apply family dedup.
         by_super_group: if True, apply super-group dedup.
+        taken: symbols that already hold a slot today (entered, open, vetoed).
+            Their family / super-group (when the matching flag is on) are
+            marked seen BEFORE the walk, so a later burst cannot pick a second
+            member of a group the BT would have deduped by ranking the whole
+            day once.
 
     Returns:
         Pruned list in input order, up to max_keep items.
@@ -174,11 +201,13 @@ def dedup_candidates(ranked_symbols: List[str],
         ['UVXY', 'AAPL', 'MSFT']
         # UVXY wins; TSLZ dropped (same lev_short super-group as UVXY);
         # AAPL, MSFT unrestricted.
+        >>> dedup_candidates(['UVXY', 'CRCD'], 2, taken=['NVDQ'])
+        ['CRCD']
+        # 2026-11-24: NVDQ already held lev_short, so UVXY is dropped.
     """
     if max_keep <= 0:
         return []
-    seen_fam = set()
-    seen_sup = set()
+    seen_fam, seen_sup, _, _ = _seed_taken(taken, by_family, by_super_group)
     kept: List[str] = []
     for sym in ranked_symbols:
         fam = symbol_family(sym) if by_family else None
@@ -195,3 +224,39 @@ def dedup_candidates(ranked_symbols: List[str],
         if len(kept) >= max_keep:
             break
     return kept
+
+
+def dedup_dropped(ranked_symbols: List[str],
+                  kept: List[str],
+                  taken: Iterable[str] = (),
+                  by_family: bool = True,
+                  by_super_group: bool = True) -> Dict[str, str]:
+    """Explain why each ranked symbol not in `kept` was dropped (logging support only).
+
+    Returns {symbol: reason} with reason "family <f> held by <holder>",
+    "super-group <sg> held by <holder>" (holder = earlier kept or taken symbol)
+    or "beyond max_keep".
+
+    Example:
+        >>> dedup_dropped(['UVXY', 'CRCD'], ['CRCD'], taken=['NVDQ'])
+        {'UVXY': 'super-group lev_short held by NVDQ'}
+    """
+    _, _, holder_fam, holder_sup = _seed_taken(taken, by_family, by_super_group)
+    kept_set = set(kept)
+    out: Dict[str, str] = {}
+    for sym in ranked_symbols:
+        fam = symbol_family(sym) if by_family else None
+        sup = symbol_super_group(sym) if by_super_group else None
+        if sym in kept_set:
+            if fam is not None:
+                holder_fam.setdefault(fam, sym)
+            if sup is not None:
+                holder_sup.setdefault(sup, sym)
+            continue
+        if sup is not None and sup in holder_sup:
+            out[sym] = f"super-group {sup} held by {holder_sup[sup]}"
+        elif fam is not None and fam in holder_fam:
+            out[sym] = f"family {fam} held by {holder_fam[fam]}"
+        else:
+            out[sym] = "beyond max_keep"
+    return out

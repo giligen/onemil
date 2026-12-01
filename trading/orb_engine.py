@@ -38,7 +38,8 @@ import pandas as pd
 from trading.buy_stop_guard import (
     BuyStopAction, BuyStopDecision, evaluate_buy_stop,
 )
-from trading.orb_correlation import dedup_candidates, symbol_family, symbol_super_group
+from trading.orb_correlation import (dedup_candidates, dedup_dropped, symbol_family,
+                                     symbol_super_group)
 from trading.orb_gap_gate import resolve_gap_input, gap_input_needs_today_open
 from trading.orb_filter import (
     FeatureParam, assign_quintile, composite_score, load_feature_params,
@@ -4163,9 +4164,8 @@ class ORBEngine:
         # restart (vetoed set is in-memory) or a multi-burst morning can
         # overshoot the daily slot invariant and replay the IREZ backfill
         # within a single burst.
-        budget = self.max_concurrent - len(
-            (symbols_entered_today | self._pdr_vetoed_today
-             | set(self.open_positions)) - self._preplace_dropped_today)
+        taken = self._slot_holders_today(symbols_entered_today)
+        budget = self.max_concurrent - len(taken)
         if budget <= 0:
             return []
         top_syms = dedup_candidates(
@@ -4173,7 +4173,9 @@ class ORBEngine:
             max_keep=budget,
             by_family=self.dedup_by_family,
             by_super_group=self.dedup_by_super_group,
+            taken=taken,
         )
+        self._log_dedup_drops(ranked_symbols, top_syms, taken)
 
         # 2026-07-03 selection audit: persist the full ranked field at every
         # placement-burst so any future BT↔live selection divergence
@@ -4591,16 +4593,18 @@ class ORBEngine:
                 q_rank = {q: i for i, q in enumerate(self.ranking_order)}
                 scored.sort(key=lambda t: (q_rank.get(t[0].quintile, 99), -t[0].composite))
                 entered = self._symbols_entered_today_db()
-                budget = self.max_concurrent - len(
-                    (entered | self._pdr_vetoed_today | set(self.open_positions))
-                    - self._preplace_dropped_today)
+                taken = self._slot_holders_today(entered)
+                budget = self.max_concurrent - len(taken)
                 if budget <= 0:
                     logger.info("[ORB PREPLACE] provisional rank — no slot budget left")
                     self._preplace_ranked_today = True
                     return
+                prov_ranked = [t[0].symbol for t in scored]
                 top_syms = dedup_candidates(
-                    [t[0].symbol for t in scored], max_keep=budget,
-                    by_family=self.dedup_by_family, by_super_group=self.dedup_by_super_group)
+                    prov_ranked, max_keep=budget,
+                    by_family=self.dedup_by_family, by_super_group=self.dedup_by_super_group,
+                    taken=taken)
+                self._log_dedup_drops(prov_ranked, top_syms, taken)
                 by_sym = {t[0].symbol: t for t in scored}
                 planned = []
                 self._preplace_vetoed = {}
@@ -4853,9 +4857,16 @@ class ORBEngine:
         counters['n_preplaced'] = len(preplaced_syms)
 
         scored = self._rank_production_final()
-        final_top_syms = set(dedup_candidates(
-            [c.symbol for c in scored], max_keep=self.max_concurrent,
-            by_family=self.dedup_by_family, by_super_group=self.dedup_by_super_group))
+        # Slot holders outside the ranked field (entered / open / vetoed today) seed the dedup; names
+        # inside the field (the preplaced ones) are ranked, never their own holder.
+        recon_ranked = [c.symbol for c in scored]
+        recon_taken = self._slot_holders_today(self._symbols_entered_today_db()) - set(recon_ranked)
+        final_top_list = dedup_candidates(
+            recon_ranked, max_keep=self.max_concurrent,
+            by_family=self.dedup_by_family, by_super_group=self.dedup_by_super_group,
+            taken=recon_taken)
+        self._log_dedup_drops(recon_ranked, final_top_list, recon_taken)
+        final_top_syms = set(final_top_list)
         final_by_sym = {c.symbol: c for c in scored}
         logger.info(
             "[ORB PREPLACE] reconcile final top-%d of %d ranked: %s | preplaced: %s",
@@ -9013,6 +9024,24 @@ class ORBEngine:
                     f"to keep the account off the PDT list.")
             return True
         return False
+
+    def _slot_holders_today(self, entered: Set[str]) -> Set[str]:
+        """Symbols that hold a slot today: entered, PDR/range vetoed or open, minus preplace-dropped.
+
+        The one expression behind both the slot budget (`max_concurrent - len(...)`) and the dedup
+        memory (`taken=`), so a later ranking burst remembers the family / super-group of every name
+        that already holds a slot (2026-11-24 CRCD).
+        """
+        return (set(entered) | self._pdr_vetoed_today
+                | set(self.open_positions)) - self._preplace_dropped_today
+
+    def _log_dedup_drops(self, ranked: List[str], kept: List[str], taken: Set[str]) -> None:
+        """INFO one line per name dropped by a family / super-group hold (not 'beyond max_keep')."""
+        for sym, reason in dedup_dropped(
+                ranked, kept, taken=taken, by_family=self.dedup_by_family,
+                by_super_group=self.dedup_by_super_group).items():
+            if reason != "beyond max_keep":
+                logger.info("[ORB] DEDUP %s dropped — %s", sym, reason)
 
     def _symbols_entered_today_db(self) -> Set[str]:
         """Return the set of symbols that have ANY ORB trade today in DB —

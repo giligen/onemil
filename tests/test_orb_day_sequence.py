@@ -115,9 +115,15 @@ class TestBurstPickBudget:
         # computation moved from _check_entries_locked into
         # _run_pool_selection (recomputed per pool, per PREREG "Slot
         # arithmetic" — shared cap, production first). Invariant unchanged.
+        # 2026-12-01 dedup slot memory (docs/orb_dedup_slot_memory_20261124.md):
+        # the expression now lives in _slot_holders_today, shared by the budget
+        # and the dedup `taken=` memory. Invariant unchanged.
         src = inspect.getsource(type(engine)._run_pool_selection)
-        assert 'symbols_entered_today | self._pdr_vetoed_today' in src \
-            and 'set(self.open_positions)' in src
+        holders = inspect.getsource(type(engine)._slot_holders_today)
+        assert 'self._slot_holders_today(symbols_entered_today)' in src \
+            and 'self.max_concurrent - len(taken)' in src
+        assert 'set(entered) | self._pdr_vetoed_today' in holders \
+            and 'set(self.open_positions)' in holders
 
     def test_dedup_handles_zero_budget(self):
         from trading.orb_correlation import dedup_candidates
