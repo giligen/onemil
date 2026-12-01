@@ -32,7 +32,7 @@ re-arm it verbatim and update the id here. The daily EOD report is a durable cro
 | `0 13`, `0 14 * * 6` | UTC | `mom_panel_refresh.py` (14:00 = retry, idempotent) | `logs/mom_panel_refresh.log` | Alpaca bars |
 | `20 14 * * 6` | UTC | `mom_bt_parity.py` | `logs/mom_bt_parity.log` | the panel refresh |
 | `4 21`, `10 21 * * 1-5` | UTC | stupid-money `eod_check.sh`, `forward_shadow.sh` — **other project, untouched** | its own | — |
-| `35 17 * * 1-5` | ET | session archive (`journalctl` grep -> `logs/session_archive/<date>.log`) | the archive | the 16:30 ET BT timer |
+| `35 17 * * 1-5` | ET | session archive (`journalctl` grep -> `logs/session_archive/<date>.log`; since 12/01 the grep also keeps `ENTRY SKIPPED` / `submit failed` lines, the why-not-ordered evidence the 11/30 parity lacked) | the archive | the 16:30 ET BT timer |
 | `5 10-16 * * 1-5` | ET | `hourly_summary.py` (10:05-16:05 ET) | `logs/hourly_summary.log` | — |
 | `10 16 * * 1-5` | ET | `guardrail.py --check` (live ledger + auto-pause) | `logs/guardrail_cron.log` | after the HOD flats |
 | `55 12,15 * * 1-5`, `0-30/5 13,16 * * 1-5` | ET | `hod_break_deadman_flat.py` ticks (gates on [close-5, close+30) from the calendar; no-op when the trader is active) | `logs/hod_deadman.log` | Alpaca calendar |

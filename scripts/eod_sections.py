@@ -468,7 +468,9 @@ def sleeve_section(day: str, client=None, ledger_path=LEDGER, weekly_path=WEEKLY
 ENGINE_LINE_PATTERNS = ("SCORED", "PICK", "VETO", "TILT", "submit_entry failed", "submit returned empty",
                         "Engine tick TIMEOUT", "GAP_GATE", "| ERROR", "WINNER STACK",
                         "PREPLACE", "range complete", "Q1 filter",   # PREPLACE..Q1: the why-not-ordered explanation
-                        "ENTRY SUBMITTED")   # preplaced names are ordered with no SCORED line (10/29 CORD, IREZ)
+                        "ENTRY SUBMITTED",   # preplaced names are ordered with no SCORED line (10/29 CORD, IREZ)
+                        "ENTRY SKIPPED")     # buy-stop guard refused the submit ("Not chasing") — 11/30 HYNX/SKHX were
+                                             # "unexplained" because this line never reached the parity (journal -g filter)
 JOURNAL_TIMEOUT_S = 60
 
 

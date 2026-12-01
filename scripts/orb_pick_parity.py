@@ -38,7 +38,10 @@ import eod_sections as es  # noqa: E402  (ONE parser for the engine log; ONE BT 
 logger = logging.getLogger("orb_pick_parity")
 
 REASONS = ("universe_live_only", "universe_bt_only", "veto_input_range", "veto_input_pdr", "param_ts_mismatch",
-           "addon_pool", "provisional_fill", "no_fill", "range_missing", "time_stop_leak", "slot_displaced", "bar_revision", "unexplained")
+           "addon_pool", "provisional_fill", "no_fill", "range_missing", "time_stop_leak", "slot_displaced", "bar_revision",
+           "chase_skip",   # 2026-12-01: the buy-stop guard refused the submit ("ENTRY SKIPPED ... Not chasing"), an obtainability
+                           # difference like no_fill — 11/30 HYNX/SKHX (preplaced, ask already past the limit at 09:35:05)
+           "unexplained")
 RANKING_ORDER = ("Q4", "Q5", "Q3", "Q2", "Q1")   # orb.yaml ranking.order (engine `self.ranking_order`): quintile, then composite DESC
 NOT_IN_TOPK_DETAIL = "ranged live, not in the live final top-K, composite not comparable"
 HARD_COMP_DRIFT = 0.05                # docs/orb_rollout_plan.md: composite drift held < 0.05; above it = a different data source
@@ -94,6 +97,19 @@ def parse_live_vetoes(text: str) -> Dict[str, str]:
     return out
 
 
+CHASE_SKIP_RE = re.compile(r"ORB: ([A-Z][A-Z0-9.]*) ENTRY SKIPPED (?:\u2014|-) (.*?)\.? Not chasing\.")
+
+
+def parse_live_chase_skips(text: str) -> Dict[str, str]:
+    """{symbol: guard reason} for every `ORB: <sym> ENTRY SKIPPED — <reason>. Not chasing.` line (trading/orb_engine.py
+    `_submit_entry`, trading/buy_stop_guard.py SKIP: the ask plus the re-bump buffer is already above the stop-limit's
+    limit). The first reason per symbol is kept (the preplace submit; a later production retry would log its own)."""
+    out: Dict[str, str] = {}
+    for m in CHASE_SKIP_RE.finditer(text):
+        out.setdefault(m.group(1), m.group(2).strip())
+    return out
+
+
 def parse_live(text: str) -> Dict:
     """Live-side facts of one session from the engine log text (via `eod_sections.parse_orb_log`)."""
     p = es.parse_orb_log(text)
@@ -104,7 +120,7 @@ def parse_live(text: str) -> Dict:
             "submitted": sorted(p["submitted"]), "scored": {s: (c, q) for s, (c, q, _) in p["scored_any"].items()},
             "features": p.get("scored_feats", {}),
             "range_done": sorted(p["range_done"]), "final_ranges": parse_final_ranges(text),
-            "vetoes": parse_live_vetoes(text), "notes": p["notes"], "seen": text,
+            "vetoes": parse_live_vetoes(text), "chase_skips": parse_live_chase_skips(text), "notes": p["notes"], "seen": text,
             "has_reconcile": "reconcile final top-" in text}
 
 
@@ -316,7 +332,12 @@ def compare(day: str, bt: Optional[Dict], live: Dict, fills: Dict[str, Dict], bo
             diffs.append(_diff(s, "bt_only", "veto_input_pdr" if lv == "pdr" else "veto_input_range",
                                f"live {lv} veto, BT passed it; live range {live['final_ranges'].get(s)}, BT range_size {bt['range_size'].get(s)}"))
         elif not bt_veto and not lv and s in bt["picks"] and s not in subs and s not in named:
-            diffs.append(_diff(s, "bt_only", "unexplained", "BT pick, in live final top-K, no live veto and never submitted"))
+            skip = (live.get("chase_skips") or {}).get(s)
+            if skip:
+                diffs.append(_diff(s, "bt_only", "chase_skip", f"buy-stop guard refused the submit: {skip} "
+                                   f"(BT fills at range_high + 30 bps; the tape was already past the limit)"))
+            else:
+                diffs.append(_diff(s, "bt_only", "unexplained", "BT pick, in live final top-K, no live veto and never submitted"))
     # the BT book entered it (its breakout triggered), live submitted it and never got a fill: entry obtainability, not selection
     entered = {s for s, r in (book or {}).items() if int(float(r.get("entered", 0) or 0)) == 1}
     for s in sorted(subs & entered):
