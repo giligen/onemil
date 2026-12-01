@@ -14,8 +14,8 @@ re-arm it verbatim and update the id here. The daily EOD report is a durable cro
 | schedule | TZ | purpose | log | depends on |
 |---|---|---|---|---|
 | `30 10 * * 1-5` | UTC | `main.py --batch` universe build (BF + ORB `daily_bars`) | `logs/universe_build.log` | Alpaca assets + daily bars; must finish before the 12:30 boot |
-| `20 12 * * 1-5` | UTC | **universe-build completion alert**: Telegram if today has no `Batch complete` line | Telegram | the 10:30 build |
-| `0 6 * * 6` | UTC | weekly verbose universe build | `logs/universe_build_weekly.log` | — |
+| `20 12 * * 1-5` | UTC | **universe-build completion alert**: Telegram if today has no `Batch complete` line (says whether the build is still running) | Telegram | the 10:30 build |
+| `0 6 * * 6` | UTC | weekly verbose universe build **+ bulk float refresh** (`--float-max-age-days 3`, ~90 min; 12/01: the whole float cohort went stale on a weekday and the 10:30 build ended 12:25) | `logs/universe_build_weekly.log` | — |
 | `45 22 * * 1-5` | UTC | `nightly_bt_update.sh` BF cache append | script's own | after the ORB BT timer (ends <= 22:41) |
 | `26 13 * * 1-5` | UTC | `orb_selection_observer.py` live-vs-BT selection watch | `logs/orb_observer_cron.log` | the morning universe/boot |
 | `20 23 * * 1-5` | UTC | `daily_green_check.py` ORB Amendment-2 green streak (waits <= 45 min for the BT) | `logs/daily_green_check.log` | ORB BT (timer), 23:15 pick parity |

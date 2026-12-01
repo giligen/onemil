@@ -74,6 +74,14 @@ def parse_args() -> argparse.Namespace:
         help='Rebuild universe (fetch assets, filter by price/float/volume, cache profiles)'
     )
     parser.add_argument(
+        '--float-max-age-days', type=int, default=None, dest='float_max_age_days',
+        help='--batch only: refresh every float older than N days instead of config.yaml'
+             ' float_cache.refresh_days (7). The Saturday 06:00 UTC build passes 3 so the whole'
+             ' universe (~7,200 yfinance calls, ~90 min) is refreshed off-hours; otherwise the'
+             ' cohort ages out together on a weekday (11/23 and 12/01: build ended 12:25 UTC,'
+             ' past the 12:20 watchdog, 5 min before the 12:30 boot).'
+    )
+    parser.add_argument(
         '--scan', action='store_true',
         help='Run real-time scanner (pre-market gaps + intraday volume/move)'
     )
@@ -155,10 +163,14 @@ def lost_symbols_verdict(lost: list, requested: int) -> str:
     return f" lost={len(lost)} [{names}]"
 
 
-def run_batch(config) -> None:
-    """Run the nightly universe builder; ANY uncaught failure = ERROR with traceback (Telegram) + exit 1."""
+def run_batch(config, float_max_age_days: Optional[int] = None) -> None:
+    """Run the nightly universe builder; ANY uncaught failure = ERROR with traceback (Telegram) + exit 1.
+
+    ``float_max_age_days`` (the ``--float-max-age-days`` flag) overrides ``config.float_cache_refresh_days``
+    for this run only — the Saturday build uses it to carry the bulk float refresh.
+    """
     try:
-        _run_batch(config)
+        _run_batch(config, float_max_age_days=float_max_age_days)
     except SystemExit:
         raise
     except Exception as e:  # noqa: BLE001 - 11/10: a silent traceback left the boot on a stale universe
@@ -168,9 +180,28 @@ def run_batch(config) -> None:
         sys.exit(1)
 
 
-def _run_batch(config) -> None:
+def float_refresh_age_days(config, override: Optional[int]) -> int:
+    """Effective float staleness (days) for this build: the CLI override when given, else config.yaml.
+
+    2026-12-01: every float in the universe was refreshed in one block (11/23), so the whole cohort went
+    stale together and a weekday build spent 90 min on yfinance (10:30 -> 12:00 UTC), tripping the 12:20
+    watchdog and finishing 5 min before the 12:30 boot. The Saturday cron passes ``--float-max-age-days 3``
+    so that block always lands on Saturday and the weekday builds only fetch new listings.
+    """
+    if override is None:
+        return int(config.float_cache_refresh_days)
+    if override < 0:
+        raise ValueError(f"--float-max-age-days must be >= 0, got {override}")
+    logger.warning("Float refresh age overridden: %d days (config %d) — every float older than that is "
+                   "re-fetched this run (bulk refresh, ~90 min for the full universe)",
+                   override, int(config.float_cache_refresh_days))
+    return int(override)
+
+
+def _run_batch(config, float_max_age_days: Optional[int] = None) -> None:
     """Body of the nightly universe builder (see run_batch)."""
     logger.info("Starting batch universe builder...")
+    refresh_days = float_refresh_age_days(config, float_max_age_days)
 
     alpaca = AlpacaClient(config.alpaca_api_key, config.alpaca_api_secret, paper=config.alpaca_paper)
     if not alpaca.test_connection():
@@ -188,7 +219,7 @@ def _run_batch(config) -> None:
         price_max=config.price_max,
         float_max=config.float_max,
         volume_profile_days=config.volume_profile_days,
-        float_cache_refresh_days=config.float_cache_refresh_days,
+        float_cache_refresh_days=refresh_days,
     )
 
     summary = builder.build()
@@ -1140,7 +1171,7 @@ def main() -> None:
     logger.info("OneMil Scanner starting...")
 
     if args.batch:
-        run_batch(config)
+        run_batch(config, float_max_age_days=args.float_max_age_days)
 
     if args.scan:
         run_scan(config, verbose=args.verbose, trade=args.trade,
