@@ -34,6 +34,7 @@ for _p in (str(ROOT), str(ROOT / "scripts")):
         sys.path.insert(0, _p)
 
 import eod_sections as es  # noqa: E402  (ONE parser for the engine log; ONE BT ranking replica)
+from trading.orb_correlation import dedup_candidates, symbol_family, symbol_super_group  # noqa: E402  (the ONE dedup rule)
 
 logger = logging.getLogger("orb_pick_parity")
 
@@ -41,7 +42,12 @@ REASONS = ("universe_live_only", "universe_bt_only", "veto_input_range", "veto_i
            "addon_pool", "provisional_fill", "no_fill", "range_missing", "time_stop_leak", "slot_displaced", "bar_revision",
            "chase_skip",   # 2026-12-01: the buy-stop guard refused the submit ("ENTRY SKIPPED ... Not chasing"), an obtainability
                            # difference like no_fill — 11/30 HYNX/SKHX (preplaced, ask already past the limit at 09:35:05)
+           "dedup_miss",   # 2026-12-02: a production fill outside the final set whose family / super-group a live final name
+                           # already held — the live dedup had no slot memory across bursts before 2026-12-02 (fix 24161a8,
+                           # docs/orb_dedup_slot_memory_20261124.md); 12/01 MSTU behind MSTX. Explains only days BEFORE the
+                           # fix went live; a later recurrence stays `unexplained` (a real defect)
            "unexplained")
+DEDUP_MEMORY_FIX_LIVE = "2026-12-02"  # first session with the dedup slot memory (commit 24161a8 at the 12:30 UTC boot)
 RANKING_ORDER = ("Q4", "Q5", "Q3", "Q2", "Q1")   # orb.yaml ranking.order (engine `self.ranking_order`): quintile, then composite DESC
 NOT_IN_TOPK_DETAIL = "ranged live, not in the live final top-K, composite not comparable"
 HARD_COMP_DRIFT = 0.05                # docs/orb_rollout_plan.md: composite drift held < 0.05; above it = a different data source
@@ -236,9 +242,25 @@ def _bt_only_reason(s: str, live: Dict, bt: Dict, day_ts_ok: bool, ts_detail: st
     return _diff(s, "bt_only", "unexplained", NOT_IN_TOPK_DETAIL)
 
 
+def _dedup_holder(sym: str, holders: List[str]) -> Optional[Tuple[str, str]]:
+    """(group, holder) when one of `holders` shares `sym`'s family or super-group (the engine's dedup rule), else None."""
+    fam, sup = symbol_family(sym), symbol_super_group(sym)
+    for h in holders:
+        if h == sym:
+            continue
+        if fam and symbol_family(h) == fam:
+            return f"family {fam}", h
+        if sup and symbol_super_group(h) == sup:
+            return f"super-group {sup}", h
+    return None
+
+
 def live_ranks(live: Dict) -> Dict[str, int]:
     """{symbol: 1-based live rank} over the live scored field UNION the live final set, with the engine's key (quintile in
-    `RANKING_ORDER`, then composite DESC). A final name with no scored entry sorts first (it is in the top-K by definition)."""
+    `RANKING_ORDER`, then composite DESC) AND the engine's dedup: a name whose family / super-group an earlier-ranked name
+    already holds gets no rank (2026-12-02: on 12/01 MSTU, BITU, ETHT, ETHU all sat ahead of BMNU only because the live
+    dedup had no memory of MSTX; the BT, ranking the day once, never saw them). A final name with no scored entry sorts
+    first (it is in the top-K by definition)."""
     q_rank = {q: i for i, q in enumerate(RANKING_ORDER)}
     final, scored = set(live["final"]), live["scored"]
 
@@ -249,7 +271,9 @@ def live_ranks(live: Dict) -> Dict[str, int]:
         comp, q = scored[sym]
         return (1, q_rank.get(q, len(RANKING_ORDER)), -comp, sym)
 
-    return {sym: i + 1 for i, sym in enumerate(sorted(final | set(scored), key=key))}
+    order = sorted(final | set(scored), key=key)
+    kept = dedup_candidates(order, max_keep=len(order))
+    return {sym: i + 1 for i, sym in enumerate(kept)}
 
 
 def _reclassify_slot_displaced(bt_only: Dict[str, Dict], live: Dict, live_only_names: List[str],
@@ -305,7 +329,15 @@ def compare(day: str, bt: Optional[Dict], live: Dict, fills: Dict[str, Dict], bo
         elif s in live["provisional"]:
             diffs.append(_diff(s, "live_fill", "provisional_fill", "filled on its provisional order, not in the final top-K"))
         else:
-            diffs.append(_diff(s, "live_fill", "unexplained", "fill outside the final top-K, neither provisional nor late"))
+            held = _dedup_holder(s, live_final)
+            if held and day < DEDUP_MEMORY_FIX_LIVE:
+                diffs.append(_diff(s, "live_fill", "dedup_miss", f"{held[0]} already held by {held[1]} in the final set; the live "
+                                   f"dedup had no slot memory across bursts before {DEDUP_MEMORY_FIX_LIVE} (fix 24161a8)"))
+            elif held:
+                diffs.append(_diff(s, "live_fill", "unexplained", f"fill outside the final top-K and {held[0]} already held by "
+                                   f"{held[1]} — the dedup slot memory (live since {DEDUP_MEMORY_FIX_LIVE}) should have dropped it"))
+            else:
+                diffs.append(_diff(s, "live_fill", "unexplained", "fill outside the final top-K, neither provisional nor late"))
     res["fills_outside_final"] = out_of_final
     if bt is None:
         res["n_unexplained"] = sum(d["reason"] == "unexplained" for d in diffs)
