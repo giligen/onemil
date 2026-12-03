@@ -3290,10 +3290,16 @@ class HodBreakEngine:
             )
 
     def _sync_phantom_watches(self) -> None:
-        """Drop any StopMonitor watch for this strategy whose broker position is zero (a leg fill or manual
-        close the normal exit paths above missed) within PHANTOM_SYNC_INTERVAL_S, with a WARNING — the last
-        line of defence behind `_drain_stop_monitor_exits`/`check_exits`. Rate-limited: one REST positions call
-        per interval, never per tick. Never raises."""
+        """Handle every StopMonitor watch for this strategy whose broker position is zero within
+        PHANTOM_SYNC_INTERVAL_S — the last line of defence behind `_drain_stop_monitor_exits`/`check_exits`, so it
+        BOOKS rather than forgets (12/03 SNDK: a squeeze leg filled inside the stream-cache lag, the REST snapshot
+        showed qty 0 and the position was dropped with no exit record). For a tracked position the exit legs are read
+        with REST truth (`_leg_status` follows a replaced leg); a leg with fills is booked through `_book_leg_fill`
+        (-> `_record_exit`: closed row, pnl, reason) and the sibling legs are cancelled as `check_exits` does. When no
+        leg shows a fill the row is marked `exit_pending_verification`/`phantom_sync_unbooked` with an ERROR, the
+        position is popped and the watch removed. A watch with no tracked position is just WARNed and removed.
+        Rate-limited: one REST positions call per interval, never per tick. Never raises; one symbol's failure
+        does not stop the others."""
         if self.stop_monitor is None:
             return
         now = time.time()
@@ -3309,11 +3315,51 @@ class HodBreakEngine:
             logger.error(f"{self.tag} phantom-watch sync: broker snapshot failed: {e}"); return
         qty_by_symbol = {p.get('symbol'): abs(int(float(p.get('qty', 0) or 0))) for p in broker_positions}
         for sym in watched:
-            if qty_by_symbol.get(sym, 0) == 0:
-                logger.warning(f"{self.tag} {sym}: StopMonitor watch active but broker position is zero — dropping phantom watch")
+            if qty_by_symbol.get(sym, 0) != 0:
+                continue
+            try:
+                self._phantom_one(sym)
+            except Exception as e:
+                logger.error(f"{self.tag} {sym}: phantom sync failed ({e}) — dropping the watch and the position")
                 try: self.stop_monitor.remove_watch(sym)
-                except Exception as e: logger.error(f"{self.tag} {sym}: remove_watch failed during phantom sync: {e}")
+                except Exception as e2: logger.error(f"{self.tag} {sym}: remove_watch failed during phantom sync: {e2}")
                 self.positions.pop(sym, None)
+
+    def _phantom_one(self, sym: str) -> None:
+        """One zero-qty watched symbol: book a leg fill the leg poll missed, else mark the row unbooked (see
+        `_sync_phantom_watches`)."""
+        pos = self.positions.get(sym)
+        if pos is None:
+            logger.warning(f"{self.tag} {sym}: StopMonitor watch active but broker position is zero — dropping phantom watch")
+            try: self.stop_monitor.remove_watch(sym)
+            except Exception as e: logger.error(f"{self.tag} {sym}: remove_watch failed during phantom sync: {e}")
+            return
+        checked = []
+        for leg_id, reason in self._exit_legs(pos):
+            if not leg_id:
+                continue
+            leg_id, st = self._leg_status(pos, leg_id, reason, rest=True)
+            checked.append(leg_id)
+            if st and int(st.get('filled_qty') or 0) > 0:
+                logger.info(f"{self.tag} {sym}: phantom sync booked the {reason} leg fill ({int(st.get('filled_qty') or 0)} sh @ "
+                            f"{float(st.get('filled_avg_price') or 0.0):.2f}) that the leg poll had not seen yet")
+                self._book_leg_fill(pos, leg_id, st, reason)
+                if sym not in self.positions:
+                    for other in (pos.tp_leg_id, pos.sl_leg_id, pos.close_order_id):   # belt and braces: nothing may keep selling
+                        if other and other != leg_id:
+                            try: self.alpaca.cancel_order(other)
+                            except Exception as e: logger.warning(f"{self.tag} {sym}: sibling cancel {other} failed ({e})")
+                    return
+        logger.warning(f"{self.tag} {sym}: StopMonitor watch active but broker position is zero — dropping phantom watch")
+        try: self.stop_monitor.remove_watch(sym)
+        except Exception as e: logger.error(f"{self.tag} {sym}: remove_watch failed during phantom sync: {e}")
+        self.positions.pop(sym, None)
+        try:
+            self.db.update_trade(pos.trade_id, {'order_status': 'exit_pending_verification', 'exit_reason': 'phantom_sync_unbooked',
+                                                'exited_at': datetime.now(timezone.utc).isoformat()})
+        except Exception as e:
+            logger.error(f"{self.tag} {sym}: phantom sync could not mark trade_id={pos.trade_id}: {e}")
+        logger.error(f"{self.tag} {sym}: phantom sync found no filled exit leg — trade_id={pos.trade_id} marked exit_pending_verification, legs checked {checked}")
 
     # ------------------------------------------------------------------ force close
     def is_force_close_time(self) -> bool:
