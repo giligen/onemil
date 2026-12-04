@@ -51,6 +51,14 @@ first tick that sees it (ERROR + Telegram "POSITION STILL HELD"); any live non-`
 window is cancelled and replaced by MARKET; every later out-of-window tick alarms while the broker still holds a
 closed cycle's shares. MOC_RELIABLE_SYMBOLS (QQQ) now governs the ENTRY leg only.
 
+2026-12-04 owner-dated entry override (docs/tom_sleeve_entry_override_20261204.md): the owner wants QQQ in on
+Monday 2026-12-07 instead of waiting for the December month end. `logs/tom_sleeve_overrides.json`
+(`{"entry": {"YYYY-MM-DD": ["QQQ", ...]}}`, written by the main session, read-only here) makes that day an 'entry'
+day for the listed symbols only (ledger deviation 'override_entry'). A held symbol is skipped on an entry session and
+every held symbol is an exit target, so a QQQ bought 12/07 stays held through the 12/31 entry session (SPY/IWM enter,
+QQQ is skipped) and exits with them on the January exit session (3rd session, 2027-01-06). An override on a regular
+exit day runs the exit leg first, then the override entry leg.
+
 Usage:
     python3 scripts/tom_sleeve.py              # act only if now is in the MOC window (15:40-15:55 ET,
                                                  # QQQ entry) or the late window (15:57-15:59 ET, SPY/IWM
@@ -76,7 +84,8 @@ import re
 import sys
 import time
 from datetime import date, datetime, time as dtime, timedelta, timezone
-from typing import Dict, List, Optional, Set
+import json
+from typing import Dict, List, Optional, Set, Tuple
 from zoneinfo import ZoneInfo
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -106,6 +115,8 @@ LATE_WINDOW_START = dtime(15, 57)
 LATE_WINDOW_END = dtime(15, 59)
 FALLBACK_LIMIT_BUFFER = 0.003  # marketable cushion (30 bps) over the latest trade so the DAY limit crosses the spread
 LEDGER_PATH = os.path.join(ROOT, 'logs', 'tom_sleeve_ledger.csv')
+OVERRIDES_PATH = os.path.join(ROOT, 'logs', 'tom_sleeve_overrides.json')
+OVERRIDE_DEVIATION = 'override_entry'
 LEDGER_FIELDS = ['date', 'action', 'symbol', 'qty', 'ref_price', 'order_id', 'status',
                   'client_order_id', 'timestamp_utc', 'partial_entry', 'deviation']
 TG_PREFIX = '[TOM]'
@@ -157,11 +168,40 @@ def month_trading_sessions(alpaca_client: AlpacaClient, year: int, month: int) -
     return sessions
 
 
-def classify_day(today: date, alpaca_client: AlpacaClient) -> str:
-    """'entry' if `today` is the LAST trading session of its month, 'exit' if it is the THIRD
-    trading session of its month (which closes the sleeve opened on the prior month's entry),
-    else 'none'. One calendar call per invocation.
+def load_overrides(path: str = None) -> Dict:
+    """Read the owner-dated override file (`{"entry": {"YYYY-MM-DD": [symbols]}}`). Missing file -> {} silently;
+    unreadable / malformed -> ERROR and {} (never raises)."""
+    path = path or OVERRIDES_PATH
+    if not os.path.exists(path):
+        return {}
+    try:
+        with open(path) as f:
+            data = json.load(f)
+        if not isinstance(data, dict):
+            raise ValueError(f"top level is {type(data).__name__}, expected an object")
+        return data
+    except (OSError, ValueError) as e:
+        logger.error(f"tom_sleeve: override file {path} unreadable/malformed ({e}) — ignoring overrides")
+        return {}
+
+
+def override_entry_symbols(today: date, overrides: Optional[Dict]) -> Tuple[str, ...]:
+    """Symbols the override file orders entered on `today`: intersection with SYMBOLS in SYMBOLS order;
+    unknown symbols are dropped with a WARNING."""
+    wanted = ((overrides or {}).get('entry') or {}).get(str(today)) or []
+    unknown = [s for s in wanted if s not in SYMBOLS]
+    if unknown:
+        logger.warning(f"tom_sleeve: override {today} names unknown symbol(s) {unknown} — dropped")
+    return tuple(s for s in SYMBOLS if s in wanted)
+
+
+def classify_day(today: date, alpaca_client: AlpacaClient, overrides: Optional[Dict] = None) -> str:
+    """'entry' if `today` is the LAST trading session of its month (or an override entry day), 'exit' if it is
+    the THIRD trading session of its month (which closes the sleeve opened on the prior month's entry),
+    else 'none'. One calendar call per invocation; none when an override makes today an entry day.
     """
+    if override_entry_symbols(today, overrides):
+        return 'entry'
     sessions = month_trading_sessions(alpaca_client, today.year, today.month)
     if not sessions:
         return 'none'
@@ -690,7 +730,7 @@ def owed_exits(ledger_rows: List[Dict], today: date, alpaca_client: AlpacaClient
 # ---------------------------------------------------------------------------
 
 def run(alpaca_client: AlpacaClient, notifier: Optional[TelegramNotifier], now_utc: datetime,
-        dry_run: bool = False, ledger_path: str = LEDGER_PATH) -> str:
+        dry_run: bool = False, ledger_path: str = LEDGER_PATH, overrides: Optional[Dict] = None) -> str:
     """One pass: act on an entry/exit day inside the window, else no-op. Returns a one-line summary
     (also what --dry-run prints). Safe to call repeatedly — every side effect is idempotency-checked.
     """
@@ -705,7 +745,13 @@ def run(alpaca_client: AlpacaClient, notifier: Optional[TelegramNotifier], now_u
         return msg
 
     ledger_rows = read_ledger(ledger_path)
-    action = classify_day(today, alpaca_client)
+    if overrides is None:
+        overrides = load_overrides(OVERRIDES_PATH)
+    override_syms = override_entry_symbols(today, overrides)
+    action = classify_day(today, alpaca_client, overrides)
+    regular = classify_day(today, alpaca_client) if override_syms else action
+    entry_symbols = SYMBOLS if regular == 'entry' or not override_syms else override_syms
+    entry_dev = OVERRIDE_DEVIATION if override_syms and regular != 'entry' else ''
     try:
         broker_open = [o for o in alpaca_client.get_open_orders() if o.get('client_order_id')]
         open_orders = {o['client_order_id']: o.get('id') for o in broker_open}
@@ -713,7 +759,7 @@ def run(alpaca_client: AlpacaClient, notifier: Optional[TelegramNotifier], now_u
     except AlpacaAPIError as e:
         logger.error(f"tom_sleeve: get_open_orders failed, proceeding on ledger state alone: {e}")
         open_orders, open_tifs = {}, {}
-    owed = owed_exits(ledger_rows, today, alpaca_client, open_orders) if action != 'exit' else {}
+    owed = owed_exits(ledger_rows, today, alpaca_client, open_orders) if regular != 'exit' else {}
     if action == 'none' and not owed:
         stray = sorted(c for c in open_orders if c.startswith('tom-'))
         if stray:
@@ -743,7 +789,7 @@ def run(alpaca_client: AlpacaClient, notifier: Optional[TelegramNotifier], now_u
             return f"{today} entry day — price fetch failed, no orders sent ({e})"
 
         moc_symbols = moc_reliable_symbols(alpaca_client)
-        for symbol in SYMBOLS:
+        for symbol in entry_symbols:
             is_moc = symbol in moc_symbols
             coid = _client_order_id(today, symbol, 'in')
             st = chain_state(alpaca_client, coid, ledger_rows, open_orders, open_tifs)
@@ -787,7 +833,7 @@ def run(alpaca_client: AlpacaClient, notifier: Optional[TelegramNotifier], now_u
                 logger.warning(f"tom_sleeve: {st['coid']} {st['status']} unfilled — resubmitting as {send_coid}")
             if dry_run:
                 lines.append(f"DRY-RUN would BUY {order_kind} {qty} {symbol} (~${price:.2f} -> "
-                              f"~${qty * price:,.0f}) id={send_coid}")
+                              f"~${qty * price:,.0f}) id={send_coid}" + (f" [{entry_dev}]" if entry_dev else ''))
                 continue
             if st['state'] == 'dead':
                 close_out_dead(st, symbol, qty, today, now_utc, ledger_path)
@@ -796,16 +842,16 @@ def run(alpaca_client: AlpacaClient, notifier: Optional[TelegramNotifier], now_u
             else:
                 result = submit_fallback_limit_buy_order(alpaca_client, symbol, qty, price, send_coid)
             append_ledger_row(_ledger_row(today, 'entry', symbol, qty, f"{price:.4f}", result['id'],
-                                           'submitted', send_coid, now_utc), ledger_path)
+                                           'submitted', send_coid, now_utc, entry_dev), ledger_path)
             msg = (f"BUY {order_kind} {qty} {symbol} submitted (~${qty * price:,.0f}) "
-                   f"id={result['id']} status={result['status']}")
+                   f"id={result['id']} status={result['status']}" + (" — override entry (owner 12/04)" if entry_dev else ''))
             notify(notifier, msg)
             lines.append(msg)
         for sym, info in _unreentered_entries(ledger_rows, today).items():
             logger.warning(f"tom_sleeve: {sym} entry owed since {info} was NOT re-entered (entry window gone)")
     # Exit leg: today's exit session targets (all held) plus any exit owed from an earlier session.
     targets: Dict[str, Dict] = {}
-    if action == 'exit':
+    if regular == 'exit':
         for symbol in SYMBOLS:
             base = _client_order_id(today, symbol, 'out')
             tracked = any(r.get('client_order_id') and _base_coid(r['client_order_id']) == base for r in ledger_rows)
@@ -1147,6 +1193,7 @@ def print_status(alpaca_client: Optional[AlpacaClient], ledger_path: str = LEDGE
               f"ref={r.get('ref_price', ''):>10} {r['status']:10s} {r['order_id']}")
     held = open_tom_symbols(rows)
     print(f"open tom sleeve (per ledger): {sorted(held) if held else '(flat)'}")
+    print(f"tom_sleeve overrides ({OVERRIDES_PATH}): {load_overrides(OVERRIDES_PATH) or '(none armed)'}")
     if alpaca_client is not None:
         try:
             positions = {p['symbol']: p['qty'] for p in alpaca_client.get_open_positions() if p['symbol'] in SYMBOLS}
