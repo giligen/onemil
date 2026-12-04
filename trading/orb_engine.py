@@ -2936,7 +2936,10 @@ class ORBEngine:
         StopMonitor's own scale-leg resize uses). Returns the qty actually
         applied (<= new_qty). Never raises; a replace failure is logged and
         leaves that leg at its previous qty (degrades the safety-net cover,
-        loudly, never silently).
+        loudly, never silently). A 42210000 / 'advanced orders' reject on a
+        readable leg the wrapper did not classify (CBRZ 2026-12-04) is routed to
+        _handle_advanced_leg (WARNING, add-stop path); an unreadable leg
+        (info None) keeps the ERROR and places NO stop (delta unknown).
         """
         broker_qty = _exit_qty_guard.get_signed_broker_qty(self.alpaca, pos.symbol)
         applied = int(new_qty)
@@ -2978,6 +2981,12 @@ class ORBEngine:
                 if new_id:
                     setattr(pos, attr, new_id)
             except Exception as e:
+                if info is not None and ('42210000' in str(e) or 'advanced orders' in str(e)):
+                    logger.warning(
+                        f"[ORB] ADD {sym}: {attr} ({leg_id[:8]}) is an advanced-order leg the wrapper "
+                        f"did not classify — routing to the add-stop path")
+                    self._handle_advanced_leg(pos, attr, leg_id, info, applied)
+                    continue
                 logger.error(
                     f"[ORB] ADD {sym}: resize {attr} ({leg_id[:8]}) FAILED: {e} — "
                     f"safety leg still covers only the pre-add qty")
@@ -3022,6 +3031,8 @@ class ORBEngine:
                          f"add shares NAKED until exit coverage repairs")
             return
         pos.add_stop_leg_ids.append(new_id)
+        if self.stop_monitor is not None:
+            self.stop_monitor.register_extra_stop(sym, new_id)   # 2026-12-04: a scale-out may shrink it
         logger.info(f"[ORB] ADD {sym}: bracket SL leg {leg_id[:8]} keeps {info['qty']}sh (Alpaca 42210000: "
                     f"an advanced-order leg's qty cannot change) — add stop {new_id[:8]} placed for "
                     f"{delta}sh @ ${px:.2f}")

@@ -2070,6 +2070,10 @@ class AlpacaClient:
                 'client_order_id': str(getattr(order, 'client_order_id', '') or ''),
                 'side': str(order.side.value) if hasattr(order, 'side') else '',
                 'type': str(order.type.value) if hasattr(order, 'type') else '',
+                'order_class': str(getattr(getattr(order, 'order_class', ''), 'value',
+                                           getattr(order, 'order_class', '')) or ''),
+                'stop_price': float(order.stop_price) if getattr(order, 'stop_price', None) else None,
+                'limit_price': float(order.limit_price) if getattr(order, 'limit_price', None) else None,
                 'legs': [
                     {
                         'id': str(leg.id),
