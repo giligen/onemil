@@ -122,6 +122,18 @@ def classify_bt_only(symbol: str, ledger_row, ctx: dict) -> str:
     return "unexplained"
 
 
+def live_only_reason(symbol: str, ctx: dict) -> str:
+    """Why a live pick is absent from the BT picks: ranked below the BT's top-10 by gap in the live gappers log
+    (the shortable pre-gate lets live reach past rank 10) -> `rank_displaced_live`; otherwise `universe_diff`."""
+    lg = ctx.get("live_gappers")
+    if lg and symbol in lg:
+        gap = lambda r: float(r.get("gap_pct") or 0)  # noqa: E731
+        rank = 1 + sum(1 for r in lg.values() if gap(r) > gap(lg[symbol]))
+        if rank > R.TOP_K:
+            return "rank_displaced_live"
+    return "universe_diff"
+
+
 def compare(day: str, bt: list, ledger_rows: list, ctx: dict) -> list:
     """Per-name parity rows. bt: [{symbol, open, ask, net}]; ledger_rows: today's ledger dicts."""
     live = {r["symbol"]: r for r in ledger_rows if r["date"] == day}
@@ -154,7 +166,8 @@ def compare(day: str, bt: list, ledger_rows: list, ctx: dict) -> list:
         out.append(row)
     for sym, lr in live.items():
         if sym not in bt_syms:
-            out.append({"date": day, "symbol": sym, "side": "live_only", "reason": "universe_diff", "live_net_bp": lr.get("net_bp", "")})
+            out.append({"date": day, "symbol": sym, "side": "live_only", "reason": live_only_reason(sym, ctx),
+                        "live_net_bp": lr.get("net_bp", "")})
     return out
 
 

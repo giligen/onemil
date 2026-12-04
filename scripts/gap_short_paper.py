@@ -289,15 +289,28 @@ def run_pick(dry_run: bool, client=None, broker=None, session=None, universe=Non
         if not dry_run:
             ll.append_rows(LEDGER, [{"date": day, "symbol": "-", "entry_status": "skipped_api", "note": str(e)[:100]}], COLUMNS)
         return 0
-    picks = R.select_picks(cands)
+    session = session or ll.make_session()
+    flags_by_sym = {}
+
+    def eligible(c: dict):
+        """Shortability gate BEFORE the top-K: a name the broker cannot short must not burn a slot. None/'error' never excludes."""
+        flags = flags_by_sym[c["symbol"]] = ll.fetch_asset_flags(session, c["symbol"])
+        if flags["borrow_status"] == "threshold_security":
+            return "threshold-list"
+        if flags["shortable"] is False:
+            return "not shortable (asset.shortable=false)"
+        return True
+
+    picks, examined = R.select_picks_detail(cands, eligible=eligible)
+    gate_skipped = [e for e in examined if e["outcome"].startswith("gate:")]
     for p in picks:
         p["qty"] = R.position_qty(p["pm_last"])
         if p["qty"] < 1:
             logger.warning("pick: %s skipped (qty floor(300/%.2f) < 1)", p["symbol"], p["pm_last"])
     picks = R.apply_gross_cap(picks)
     existing = {o["symbol"] for o in order_ids if o["client_order_id"].startswith(f"gapshort-{day}-")}   # ANY status, today
-    session = session or ll.make_session()
-    locs = ll.fetch_locates(session, [p["symbol"] for p in picks]) if picks else {}
+    looked_up = [e["cand"]["symbol"] for e in examined if e["cand"]["symbol"] in flags_by_sym]
+    locs = ll.fetch_locates(session, looked_up) if looked_up else {}     # ONE advisory batch after the walk
     rows, log_gap, late = [], [], False
     picked = {p["symbol"] for p in picks}
     for c in cands:
@@ -306,7 +319,7 @@ def run_pick(dry_run: bool, client=None, broker=None, session=None, universe=Non
                             "l1": round(c["l1"]), "picked": int(c["symbol"] in picked)})
     for p in picks:
         sym = p["symbol"]
-        flags = ll.fetch_asset_flags(session, sym)
+        flags = flags_by_sym[sym]
         bs = flags["borrow_status"]
         if bs == "error":
             # 2026-11-23: the shared helper logs WARNING per symbol (the locate ledger aggregates its 600 names into one
@@ -346,6 +359,15 @@ def run_pick(dry_run: bool, client=None, broker=None, session=None, universe=Non
                     row.update(entry_status="rejected", note=str(e)[:120])
                     logger.warning("pick: order rejected for %s: %s", sym, e)
         rows.append(row)
+    for e in gate_skipped:           # gate-skipped names keep today's skipped-row shape (parity reasons not_shortable / rejected_htb)
+        c, flags = e["cand"], flags_by_sym[e["cand"]["symbol"]]
+        loc = locs.get(c["symbol"], {"locate_status": "error", "fee_per_share": ""})
+        note = e["outcome"][len("gate:"):]
+        rows.append({"date": day, "symbol": c["symbol"], "pm_last": c["pm_last"], "prev_close": c["prev_close"],
+                     "gap_pct": round(c["gap"] * 100, 3), "l1": round(c["l1"]), "qty": R.position_qty(c["pm_last"]),
+                     "borrow_status": flags["borrow_status"], "locate_status": loc["locate_status"], "locate_fee_bp": "",
+                     "entry_status": "skipped", "note": note})
+        logger.warning("pick: %s skipped (%s)", c["symbol"], note)
     if late:
         logger.warning("OPG deadline passed, %d names not submitted", sum(1 for r in rows if r.get("entry_status") == "not_submitted"))
     n_rej = sum(1 for r in rows if r.get("entry_status") == "rejected")
@@ -354,7 +376,8 @@ def run_pick(dry_run: bool, client=None, broker=None, session=None, universe=Non
         logger.error("pick: ALL %d submitted picks were rejected by the broker", n_rej)
     elif n_rej:
         logger.warning("pick: %d of %d submitted picks rejected by the broker (ledger entry_status=rejected)", n_rej, n_ord)
-    logger.info("GAPSHORT PICK %s: %d gappers, %d L1-qualified top picks, %d ordered/skipped rows", day, len(cands), len(picks), len(rows))
+    logger.info("GAPSHORT PICK %s: %d gappers, %d examined, %d gate-skipped, %d picks", day, len(cands), len(examined),
+                len(gate_skipped), len(picks))
     for r in rows:
         print({k: r.get(k, "") for k in ("date", "symbol", "gap_pct", "l1", "qty", "borrow_status", "locate_status", "entry_status", "note")})
     if dry_run:

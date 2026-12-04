@@ -14,7 +14,7 @@ from __future__ import annotations
 import math
 import re
 from datetime import date, datetime, timedelta
-from typing import Iterable, Optional, Sequence
+from typing import Callable, Iterable, Optional, Sequence
 from zoneinfo import ZoneInfo
 
 ET = ZoneInfo("America/New_York")
@@ -83,19 +83,64 @@ def is_excluded_symbol(symbol: str) -> bool:
     return bool(EXCLUDE_RE.match(symbol))
 
 
-def select_picks(cands: Sequence[dict], l1_cutoff: float = float(L1_MIN_USD), min_gap: Optional[float] = GAP_MIN,
-                 max_gap: Optional[float] = GAP_MAX, top_n: int = TOP_K) -> list:
-    """Rules 1-3: gap window and symbol exclusion -> rank by gap desc -> top N -> keep L1 >= cutoff.
+# 09:20 ET pick, 09:27:30 OPG deadline, one paced asset GET per name: at most this many gate lookups per pick run.
+MAX_GATE_LOOKUPS = 25
 
-    `cands` are dicts with `symbol`, `gap` (fraction) and `l1` (None/NaN when unknown -> never picked). min_gap/max_gap None
-    disables that bound (the parity test uses None for the floor: the BT ranked a scanner population, not gap >= 10 %).
-    Ties on gap break by symbol so the result is deterministic.
+
+def _l1_ok(c: dict, l1_cutoff: float) -> bool:
+    """True when the candidate's L1 dollar volume is known and at or above the cutoff."""
+    return c.get("l1") is not None and not math.isnan(c["l1"]) and c["l1"] >= l1_cutoff
+
+
+def select_picks_detail(cands: Sequence[dict], l1_cutoff: float = float(L1_MIN_USD), min_gap: Optional[float] = GAP_MIN,
+                        max_gap: Optional[float] = GAP_MAX, top_n: int = TOP_K,
+                        eligible: Optional[Callable[[dict], bool]] = None) -> tuple:
+    """Rules 1-3 with the optional shortability gate BEFORE the top-N: returns (kept, examined).
+
+    eligible None = the BT form: gap-ranked top N, then the L1 cutoff.  With `eligible` the gap-ranked pool is walked in
+    order: a name failing L1 is skipped without a lookup (outcome 'l1'), the L1-qualified are gated by `eligible(c)` (a
+    False outcome is recorded as 'gate:<eligible-name or reason>'), and the walk stops at `top_n` kept names or after
+    MAX_GATE_LOOKUPS lookups.  `examined` is a list of {"cand", "outcome"} (outcome 'picked' / 'l1' / 'gate:...').
+    `eligible` returns True to keep, or False / a reason string to reject (the string becomes the outcome suffix).
     """
     pool = [c for c in cands if c.get("gap") is not None and not is_excluded_symbol(c["symbol"])
             and (min_gap is None or c["gap"] >= min_gap) and (max_gap is None or c["gap"] <= max_gap)]
     pool.sort(key=lambda c: (-c["gap"], c["symbol"]))
-    top = pool[:top_n]
-    return [c for c in top if c.get("l1") is not None and not math.isnan(c["l1"]) and c["l1"] >= l1_cutoff]
+    kept, examined, lookups = [], [], 0
+    if eligible is None:
+        for c in pool[:top_n]:
+            ok = _l1_ok(c, l1_cutoff)
+            examined.append({"cand": c, "outcome": "picked" if ok else "l1"})
+            if ok:
+                kept.append(c)
+        return kept, examined
+    for c in pool:
+        if len(kept) >= top_n or lookups >= MAX_GATE_LOOKUPS:
+            break
+        if not _l1_ok(c, l1_cutoff):
+            examined.append({"cand": c, "outcome": "l1"})
+            continue
+        lookups += 1
+        verdict = eligible(c)
+        if verdict is True:
+            kept.append(c)
+            examined.append({"cand": c, "outcome": "picked"})
+        else:
+            examined.append({"cand": c, "outcome": "gate:" + (verdict if isinstance(verdict, str) and verdict else "ineligible")})
+    return kept, examined
+
+
+def select_picks(cands: Sequence[dict], l1_cutoff: float = float(L1_MIN_USD), min_gap: Optional[float] = GAP_MIN,
+                 max_gap: Optional[float] = GAP_MAX, top_n: int = TOP_K,
+                 eligible: Optional[Callable[[dict], bool]] = None) -> list:
+    """Rules 1-3: gap window and symbol exclusion -> rank by gap desc -> top N -> keep L1 >= cutoff.
+
+    `cands` are dicts with `symbol`, `gap` (fraction) and `l1` (None/NaN when unknown -> never picked). min_gap/max_gap None
+    disables that bound (the parity test uses None for the floor: the BT ranked a scanner population, not gap >= 10 %).
+    Ties on gap break by symbol so the result is deterministic.  `eligible` (optional) moves the shortability gate before
+    the top-N, see select_picks_detail.
+    """
+    return select_picks_detail(cands, l1_cutoff, min_gap, max_gap, top_n, eligible)[0]
 
 
 def position_qty(pm_last: float, notional: float = float(NOTIONAL_PER_NAME)) -> int:
