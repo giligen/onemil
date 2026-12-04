@@ -15,11 +15,29 @@ Pure data module. Two levels of correlation dedup applied per trading day:
 Reuse: `symbol_family(sym)` and `symbol_super_group(sym)` return None if the
 symbol isn't classified — those are treated as unconstrained (no dedup).
 
+2026-12-04: symbols the static lists do not know (2026 single-stock wrappers from Tradr / Defiance /
+GraniteShares / T-REX / Leverage Shares / new Direxion) get family + direction from their fund NAME
+(`wrapper_family_from_name`, names in data/research/orb_asset_names.csv + live `register_asset_name`).
+Static lists stay authoritative. Env `ORB_NAME_FAMILIES=0` disables the name path (research A/B only).
+Spec: docs/orb_wrapper_family_from_name_20261204.md.
+
 Validated 2026-04-18 through defended pipeline backtest.
 """
 from __future__ import annotations
 
-from typing import Dict, Iterable, List, Optional
+import csv
+import logging
+import os
+import re
+from typing import Dict, Iterable, List, Optional, Tuple
+
+from trading.orb_asset_class import WRAPPER_RE, _ANCHOR_STOP
+
+logger = logging.getLogger(__name__)
+
+ASSET_NAMES_PATH = os.path.join(
+    os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+    'data', 'research', 'orb_asset_names.csv')
 
 
 # ---------------------------------------------------------------------------
@@ -124,6 +142,76 @@ _SYM_TO_FAMILY: Dict[str, str] = {
 }
 
 
+_NAME_STOP = set(_ANCHOR_STOP) | {
+    'TIDAL', 'TRUST', 'II', 'DEFIANCE', 'PROSHARES', 'GRANITESHARES', 'TRADR', 'DIREXION', 'LEVERAGE',
+    'SHARES', 'T', 'REX', 'T-REX', 'DAILY', 'TARGET', 'ETF', 'ETN', '1X', '2X', '3X', '1.5X', 'SHORT',
+    'LONG', 'BULL', 'BEAR', 'INVERSE', 'ULTRA', 'ULTRASHORT', 'ULTRAPRO', 'AND', 'THE', 'OF'}
+_UNDERLYING_ALIAS = {'ANT': 'ANTHROPIC', 'ANTHROPIC': 'ANTHROPIC', 'SK HYNIX': 'SKHYNIX',
+                     'SKHY': 'SKHYNIX', 'HYNIX': 'SKHYNIX'}
+_SHORT_RE = re.compile(r'\b(Short|Bear|Inverse|UltraShort)\b', re.I)
+_LONG_RE = re.compile(r'\b(Long|Bull|Ultra|UltraPro)\b', re.I)
+# Underlyings whose leveraged wrappers are NOT a bet on equity-market direction (the super-group's mechanism:
+# "lev-short wrappers all win when the market falls"): commodities, rates, FX, volatility. They still get a FAMILY
+# (BOIL vs KOLD dedup) but no lev_long / lev_short super-group. Static-list members (UVXY, VXX, ...) are unaffected.
+_NO_SUPER_GROUP_TOKENS = {'NATURAL', 'GAS', 'OIL', 'CRUDE', 'GOLD', 'SILVER', 'COPPER', 'PLATINUM', 'URANIUM',
+                          'COMMODITY', 'TREASURY', 'TREASURIES', 'BOND', 'BONDS', 'YEN', 'EURO', 'DOLLAR', 'VIX',
+                          'VOLATILITY', 'FUTURES'}
+
+_ASSET_NAMES: Optional[Dict[str, str]] = None
+
+
+def load_asset_names() -> Dict[str, str]:
+    """Lazy-load the shared symbol->name map from ASSET_NAMES_PATH (missing file: WARNING once, empty map)."""
+    global _ASSET_NAMES
+    if _ASSET_NAMES is None:
+        names: Dict[str, str] = {}
+        try:
+            with open(ASSET_NAMES_PATH, newline='', encoding='utf-8') as fh:
+                for row in csv.DictReader(fh):
+                    if row.get('symbol') and row.get('name'):
+                        names[row['symbol']] = row['name']
+        except OSError as e:
+            logger.warning("orb_correlation: asset-name file %s unreadable (%s) — name-derived "
+                           "families disabled until live registers names", ASSET_NAMES_PATH, e)
+        _ASSET_NAMES = names
+    return _ASSET_NAMES
+
+
+def register_asset_name(symbol: str, name: Optional[str]) -> None:
+    """Add a symbol->name pair to the in-memory map (live use for names the file lacks)."""
+    if symbol and name:
+        load_asset_names()[symbol] = name
+
+
+def asset_name(symbol: str) -> Optional[str]:
+    """The registered fund name for `symbol`, or None."""
+    return load_asset_names().get(symbol)
+
+
+def wrapper_family_from_name(symbol: str, name: Optional[str]) -> Tuple[Optional[str], Optional[str]]:
+    """Derive (family_key, super_group) from a fund name; (None, None) for empty / non-wrapper names.
+
+    Direction: lev_short on Short/Bear/Inverse/UltraShort, else lev_long on Long/Bull/Ultra/UltraPro, else None.
+    Family: `name:<underlying>` from the name tokens left after dropping issuer/structure words.
+    """
+    nm = name if isinstance(name, str) else ''
+    if not nm.strip() or not WRAPPER_RE.search(nm):
+        return None, None
+    group = 'lev_short' if _SHORT_RE.search(nm) else ('lev_long' if _LONG_RE.search(nm) else None)
+    toks = [t.strip(',.()') for t in nm.upper().split()]
+    if any(t in _NO_SUPER_GROUP_TOKENS for t in toks):
+        group = None          # commodity / rates / FX / vol wrapper: family only, no market-direction super-group
+    under = ' '.join(t for t in toks if t and t not in _NAME_STOP)
+    under = _UNDERLYING_ALIAS.get(under, under)
+    fam = f"name:{under.lower().replace(' ', '')}" if under else None
+    return fam, group
+
+
+def _name_path_on() -> bool:
+    """False when env ORB_NAME_FAMILIES=0 (research A/B toggle)."""
+    return os.environ.get('ORB_NAME_FAMILIES', '1') != '0'
+
+
 def symbol_family(symbol: str) -> Optional[str]:
     """Return the family_id for a symbol, or None if unclassified.
 
@@ -133,7 +221,10 @@ def symbol_family(symbol: str) -> Optional[str]:
         >>> symbol_family('AAPL')
         None
     """
-    return _SYM_TO_FAMILY.get(symbol)
+    fam = _SYM_TO_FAMILY.get(symbol)
+    if fam is None and _name_path_on():
+        fam = wrapper_family_from_name(symbol, asset_name(symbol))[0]
+    return fam
 
 
 def symbol_super_group(symbol: str) -> Optional[str]:
@@ -151,6 +242,8 @@ def symbol_super_group(symbol: str) -> Optional[str]:
         return 'lev_short'
     if symbol in _LEV_LONG_SET:
         return 'lev_long'
+    if _name_path_on():
+        return wrapper_family_from_name(symbol, asset_name(symbol))[1]
     return None
 
 

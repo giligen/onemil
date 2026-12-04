@@ -331,3 +331,13 @@ def _database_schema_template(tmp_path_factory):
     Database.__init__ = init_from_template
     yield template
     Database.__init__ = _REAL_DB_INIT
+
+
+@pytest.fixture(autouse=True)
+def _orb_asset_names_isolated(monkeypatch):
+    """Isolate every test from the shared 14K-row asset-name file (data/research/orb_asset_names.csv, refreshed
+    nightly): the name-derived dedup path (docs/orb_wrapper_family_from_name_20261204.md) stays ON, as in production,
+    but starts from an EMPTY name map, so historical replays built from real symbols (AMDD, NVDQ, ...) keep the static
+    grouping they were written against. Tests of the name path register names explicitly (their `names` fixture)."""
+    import trading.orb_correlation as _oc
+    monkeypatch.setattr(_oc, '_ASSET_NAMES', {})

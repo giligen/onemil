@@ -38,8 +38,8 @@ import pandas as pd
 from trading.buy_stop_guard import (
     BuyStopAction, BuyStopDecision, evaluate_buy_stop,
 )
-from trading.orb_correlation import (dedup_candidates, dedup_dropped, symbol_family,
-                                     symbol_super_group)
+from trading.orb_correlation import (asset_name, dedup_candidates, dedup_dropped, register_asset_name,
+                                     symbol_family, symbol_super_group, wrapper_family_from_name)
 from trading.orb_gap_gate import resolve_gap_input, gap_input_needs_today_open
 from trading.orb_filter import (
     FeatureParam, assign_quintile, composite_score, load_feature_params,
@@ -4179,6 +4179,7 @@ class ORBEngine:
         budget = self.max_concurrent - len(taken)
         if budget <= 0:
             return []
+        self._ensure_asset_names(ranked_symbols)
         top_syms = dedup_candidates(
             ranked_symbols,
             max_keep=budget,
@@ -4611,6 +4612,7 @@ class ORBEngine:
                     self._preplace_ranked_today = True
                     return
                 prov_ranked = [t[0].symbol for t in scored]
+                self._ensure_asset_names(prov_ranked)
                 top_syms = dedup_candidates(
                     prov_ranked, max_keep=budget,
                     by_family=self.dedup_by_family, by_super_group=self.dedup_by_super_group,
@@ -4872,6 +4874,7 @@ class ORBEngine:
         # inside the field (the preplaced ones) are ranked, never their own holder.
         recon_ranked = [c.symbol for c in scored]
         recon_taken = self._slot_holders_today(self._symbols_entered_today_db()) - set(recon_ranked)
+        self._ensure_asset_names(recon_ranked)
         final_top_list = dedup_candidates(
             recon_ranked, max_keep=self.max_concurrent,
             by_family=self.dedup_by_family, by_super_group=self.dedup_by_super_group,
@@ -9045,6 +9048,24 @@ class ORBEngine:
         """
         return (set(entered) | self._pdr_vetoed_today
                 | set(self.open_positions)) - self._preplace_dropped_today
+
+    def _ensure_asset_names(self, symbols: List[str]) -> None:
+        """Register fund names for ranked symbols the dedup cannot group (2026-12-04 spec): for each symbol with no
+        static family/super-group and no name in the shared map, fetch the name and register it. Never raises."""
+        for sym in symbols:
+            try:
+                if symbol_family(sym) or symbol_super_group(sym) or asset_name(sym):
+                    continue
+                name = self.alpaca.get_asset_name(sym) if hasattr(self.alpaca, 'get_asset_name') else None
+                if not isinstance(name, str) or not name.strip():
+                    logger.warning(f"[ORB] FAMILY {sym}: no asset name — dedup cannot group it")
+                    continue
+                register_asset_name(sym, name)
+                fam, grp = wrapper_family_from_name(sym, name)
+                if fam or grp:
+                    logger.info(f"[ORB] FAMILY {sym} -> {fam}/{grp} (name-derived)")
+            except Exception as e:
+                logger.warning(f"[ORB] FAMILY {sym}: asset-name lookup failed: {e}")
 
     def _log_dedup_drops(self, ranked: List[str], kept: List[str], taken: Set[str]) -> None:
         """INFO one line per name dropped by a family / super-group hold (not 'beyond max_keep')."""
