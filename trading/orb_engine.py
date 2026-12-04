@@ -981,7 +981,7 @@ class ORBEngine:
         self._sweep_pass_count_today = 0           # fetch passes run today
         self._sweep_last_pass_mono = 0.0           # monotonic time of the last pass end
         self._sweep_initial_missing: List[str] = []  # rangeless at the first pass today
-        self._sweep_classes_today: Dict[str, str] = {}  # sym -> no_bars/short_window/no_open_bar
+        self._sweep_classes_today: Dict[str, str] = {}  # sym -> no_bars/short_window_interior_gap/short_window_trailing/no_open_bar
         self._sweep_degraded_alarmed_today = False  # the ERROR fires once per day
 
         # Planner (stateless, built once)
@@ -1931,7 +1931,8 @@ class ORBEngine:
 
         filled_syms: Set[str] = set()
         counts = {'fetched': 0, 'applied': 0, 'superseded': 0,
-                  'short_window': 0, 'no_open_bar': 0}
+                  'short_window_interior_gap': 0, 'short_window_trailing': 0,
+                  'no_open_bar': 0}
 
         def _ingest_batch(sym_list, bars_map):
             """Apply fetched bars; caller holds `_lock` (or owns the engine)."""
@@ -1962,6 +1963,16 @@ class ORBEngine:
                         # count WHY instead of silently continuing.
                         why = _classify_rangeless(b)
                         counts[why] += 1
+                        if (why == 'short_window_interior_gap'
+                                and self._sweep_classes_today.get(sym) != why):
+                            miss = ','.join(
+                                t.tz_convert('America/New_York').strftime('%H:%M')
+                                for t in _interior_missing_minutes(b))
+                            logger.info(
+                                f"ORB: {sym} opening range can never complete — "
+                                f"minute(s) {miss} inside the 09:30-09:34 window never "
+                                f"printed; the BT drops it (fewer than 5 bars), no "
+                                f"stand-in slot")
                         self._sweep_classes_today[sym] = why
                 except Exception as e:
                     logger.warning(f"ORB: post-open sweep ingest({sym}) failed: {e}")
@@ -2026,7 +2037,8 @@ class ORBEngine:
             retry_bars = self._fetch_sweep_bars(still_missing, minutes_since_open)
             retry_s = time.time() - t_retry
             counts.update(fetched=0, applied=0, superseded=0,
-                          short_window=0, no_open_bar=0)
+                          short_window_interior_gap=0, short_window_trailing=0,
+                          no_open_bar=0)
             with guard:
                 if _day_rolled():
                     return set()
@@ -2083,15 +2095,19 @@ class ORBEngine:
             return
         groups: Dict[str, List[str]] = {'short_window': [], 'no_bars': [],
                                         'no_open_bar': []}
+        n_interior = 0
         for sym in leftovers:
-            groups[self._sweep_classes_today.get(sym, 'no_bars')].append(sym)
+            cls = self._sweep_classes_today.get(sym, 'no_bars')
+            n_interior += cls == 'short_window_interior_gap'
+            groups['short_window' if cls.startswith('short_window') else cls].append(sym)
 
         def _fmt(names: List[str]) -> str:
             return f"[{','.join(names[:8])}{'...' if len(names) > 8 else ''}]"
 
         logger.warning(
             f"ORB: post-open range sweep gave up at {hhmmss} ET — "
-            f"{len(leftovers)}/{n} rangeless: short_window {_fmt(groups['short_window'])}, "
+            f"{len(leftovers)}/{n} rangeless: short_window {_fmt(groups['short_window'])} "
+            f"(interior {n_interior} / trailing {len(groups['short_window']) - n_interior}), "
             f"no_bars {_fmt(groups['no_bars'])}, no_open_bar {_fmt(groups['no_open_bar'])} "
             f"(filled {filled}/{n})")
         # The alarm measures VENDOR lateness: a `short_window` leftover had bars on
@@ -6003,6 +6019,10 @@ class ORBEngine:
         slot. Never used for a phantom (BT never sees it), once the real range
         exists (the real candidate wins), after the name was planned/entered,
         or for an order: callers never place a stand-in.
+
+        2026-12-04: also never for a name whose sweep class is
+        'short_window_interior_gap' / 'no_open_bar' (the BT drops it, so it burns
+        no BT slot); 'short_window_trailing' or an unknown class keeps the stand-in.
         """
         out: List[CandidateState] = []
         entered = symbols_entered_today or set()
@@ -6013,9 +6033,21 @@ class ORBEngine:
                     or sym in entered
                     or self._symbol_pool.get(sym, 'production') != 'production'):
                 continue
+            klass = self._sweep_classes_today.get(sym)
+            if klass in ('short_window_interior_gap', 'no_open_bar'):
+                # The BT has no row for a name without five opening bars: no slot.
+                if log:
+                    logger.info(
+                        f"ORB: GRACE stand-in {sym} not ranked — {klass}: the BT has "
+                        f"no row for a name without five opening bars")
+                continue
             skip = self._grace_skip(sym)
             if skip is None or skip[0] not in ('veto', 'spread'):
                 continue
+            if klass is None and log:
+                logger.warning(
+                    f"ORB: GRACE stand-in {sym} has no sweep class (sweep never ran "
+                    f"or its fetch failed) — keeping the stand-in as before")
             if log:
                 logger.info(
                     f"ORB: GRACE stand-in {sym} ranks from its 09:34:57 provisional "
@@ -8759,7 +8791,7 @@ class ORBEngine:
         self._sweep_pass_count_today = 0           # fetch passes run today
         self._sweep_last_pass_mono = 0.0           # monotonic time of the last pass end
         self._sweep_initial_missing: List[str] = []  # rangeless at the first pass today
-        self._sweep_classes_today: Dict[str, str] = {}  # sym -> no_bars/short_window/no_open_bar
+        self._sweep_classes_today: Dict[str, str] = {}  # sym -> no_bars/short_window_interior_gap/short_window_trailing/no_open_bar
         self._sweep_degraded_alarmed_today = False  # the ERROR fires once per day
         self._pdr_vetoed_today = set()
         self._first_submit_latency_logged = False
@@ -9652,14 +9684,34 @@ class ORBEngine:
 # Module-level helpers
 # ---------------------------------------------------------------------------
 
+def _interior_missing_minutes(bars_df: pd.DataFrame, range_minutes: int = 5) -> List[pd.Timestamp]:
+    """Opening-window minutes (UTC stamps) that never printed although a LATER bar
+    was fetched. Empty when there is no open bar or only trailing minutes are
+    missing. Such a minute can never be filled: the BT (`len(range_bars) <
+    RANGE_MINUTES` -> no row) drops the name (2026-12-04, NSLR 11/24, LINC 12/01)."""
+    open_ts = _first_session_open_ts_utc(bars_df)
+    if open_ts is None:
+        return []
+    ts = pd.to_datetime(bars_df['timestamp'], utc=True, errors='coerce').dropna()
+    latest = ts.max()
+    have = set(ts)
+    return [t for t in (open_ts + timedelta(minutes=i) for i in range(range_minutes))
+            if t < latest and t not in have]
+
+
 def _classify_rangeless(bars_df: pd.DataFrame) -> str:
     """Why did non-empty sweep bars not complete a range? Returns
-    'no_open_bar' (no 09:30 session-open bar found) or 'short_window'
-    (< 5 bars inside [session_open, +5 min))."""
+    'no_open_bar' (no 09:30 session-open bar found),
+    'short_window_interior_gap' (a minute strictly before the latest fetched bar
+    is missing inside [open, +5 min): can never close, the BT has no row) or
+    'short_window_trailing' (bars contiguous from the open, only the last
+    minute(s) missing: bar-consolidation lag, may still complete)."""
     open_ts = _first_session_open_ts_utc(bars_df)
     if open_ts is None:
         return 'no_open_bar'
-    return 'short_window'
+    if _interior_missing_minutes(bars_df):
+        return 'short_window_interior_gap'
+    return 'short_window_trailing'
 
 
 def _first_session_open_ts_utc(bars_df: pd.DataFrame) -> Optional[pd.Timestamp]:
