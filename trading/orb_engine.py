@@ -3043,6 +3043,8 @@ class ORBEngine:
             try:
                 self.alpaca.cancel_order(oid)
                 pos.add_stop_leg_ids.remove(oid)
+                if self.stop_monitor is not None:
+                    self.stop_monitor.unregister_extra_stop(pos.symbol, oid)
                 logger.info(f"[ORB] ADD {pos.symbol}: add stop {oid[:8]} cancelled (position shrinks)")
             except Exception as e:
                 logger.warning(f"[ORB] ADD {pos.symbol}: add stop {oid[:8]} cancel failed ({e}) — id kept")
@@ -9541,6 +9543,7 @@ class ORBEngine:
                 self.db.update_trade(t['id'], {
                     'exit_price': exit_price,
                     'exit_reason': ExitReason.FORCE_CLOSE.value,
+                    'order_status': 'closed',
                     'exited_at': sell.filled_at or datetime.now(timezone.utc),
                     'pnl': pnl,
                     'pnl_pct': pnl_pct,

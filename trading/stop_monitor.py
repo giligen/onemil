@@ -702,6 +702,7 @@ class StopMonitor:
         # 2026-11-11 AXSM: a force close in flight must not race the coverage repair.
         self._closing_marks: Dict[str, tuple] = {}          # symbol -> (strategy, marked_at epoch s)
         self._coverage_placed_ids: Dict[str, set] = {}      # symbol -> order ids exit-coverage placed
+        self._extra_stop_ids: Dict[str, set] = {}           # symbol -> plain add stops the engine placed (not bracket legs)
         self._coverage_excess_warned: set = set()
         self._coverage_unledgered_warned: set = set()   # (symbol, day) ORB unledgered-fill ERRORs
         self._coverage_cycle_no = 0
@@ -904,6 +905,34 @@ class StopMonitor:
         """Drop the close-in-flight mark for `symbol` (idempotent)."""
         with self._exit_lock:
             self._closing_marks.pop(symbol, None)
+
+    def register_extra_stop(self, symbol: str, order_id: str) -> None:
+        """Register a plain stop-sell order (an ORB add stop) that is ours but not a bracket leg, so a
+        scale-out can shrink it to free shares (2026-12-04 CBRZ)."""
+        if order_id:
+            self._extra_reg().setdefault(symbol, set()).add(order_id)
+
+    def unregister_extra_stop(self, symbol: str, order_id: str) -> None:
+        """Forget a registered extra stop (cancelled / replaced away); unknown ids are ignored."""
+        reg = self._extra_reg()
+        ids = reg.get(symbol)
+        if ids is not None:
+            ids.discard(order_id)
+            if not ids:
+                reg.pop(symbol, None)
+
+    def extra_sell_order_ids(self, symbol: str) -> set:
+        """Coverage-placed stop ids UNION registered extra stop ids of a symbol (a copy)."""
+        return self.coverage_order_ids(symbol) | set(self._extra_reg().get(symbol, ()))
+
+    def _extra_reg(self) -> Dict[str, set]:
+        """The symbol -> extra-stop-id registry; created on first use so a partially constructed monitor
+        (rehydrate / test doubles built without __init__) never raises AttributeError."""
+        reg = getattr(self, '_extra_stop_ids', None)
+        if reg is None:
+            reg = {}
+            self._extra_stop_ids = reg
+        return reg
 
     def coverage_order_ids(self, symbol: str) -> set:
         """Order ids exit coverage placed for `symbol` (a force-close retry cancels them)."""
@@ -2282,6 +2311,90 @@ class StopMonitor:
         except Exception:
             return True
 
+    _TERMINAL_ORDER_STATUSES = ('filled', 'canceled', 'cancelled', 'expired', 'rejected', 'replaced', 'done_for_day')
+
+    def _scale_free_extras(self, symbol: str, watch: WatchEntry, client, broker_qty: int,
+                           shrunk: list) -> bool:
+        """2026-12-04 CBRZ: free shares held by plain extra stops (coverage / add stops) for the scale sell.
+
+        held = bracket pair qty (counted ONCE) + sum of live extra stop qtys. When broker_qty - held
+        < scale_qty, shrink extras largest-first (replace to a smaller qty, or cancel when fully taken);
+        the new id replaces the old in its registry set. Bracket legs are never replaced (42210000).
+        Each change is appended to `shrunk` as (kind, current_id, original_qty, cancelled) for
+        _restore_scale_legs. Returns False (WARNING, failure counted) when an order is unreadable."""
+        # a coverage id adopted as the watch's own leg (D2) is counted as the pair, not twice
+        extra_ids = self.extra_sell_order_ids(symbol) - {watch.sl_leg_id, watch.tp_leg_id}
+        if not extra_ids:
+            return True
+
+        def _read(oid):
+            o = client.get_order(oid) or {}
+            st = str(o.get('status') or '').lower().rsplit('.', 1)[-1]
+            raw = o.get('qty')
+            return st, int(float(raw)) if raw not in (None, '') else 0
+
+        try:
+            pair_id = watch.sl_leg_id or watch.tp_leg_id
+            held = 0
+            if pair_id:
+                pst, pq = _read(pair_id)
+                held = 0 if pst in self._TERMINAL_ORDER_STATUSES else pq   # a dead leg holds nothing
+            extras = []
+            for oid in extra_ids:
+                st, q = _read(oid)
+                if st in self._TERMINAL_ORDER_STATUSES or q <= 0:
+                    continue
+                extras.append((q, oid))
+        except Exception as e:
+            watch.scale_fail_count += 1
+            logger.warning(f"StopMonitor: {symbol} scale-out abort — extra stop / leg order unreadable ({e}); "
+                           f"no submit (attempt {watch.scale_fail_count}/{_SCALE_MAX_FAILS})")
+            if watch.scale_fail_count >= _SCALE_MAX_FAILS:
+                logger.error(f"StopMonitor: {symbol} scale-out DISARMED after {watch.scale_fail_count} "
+                             f"consecutive failures (last: {e}) — in-engine stop still protects the position")
+                watch.scale_qty = 0
+            return False
+        held += sum(q for q, _ in extras)
+        free = max(0, broker_qty - held)
+        if free >= watch.scale_qty or not extras:
+            return True
+        deficit = watch.scale_qty - free
+        logger.info(f"StopMonitor: {symbol} scale-out: held {held}/{broker_qty} ({len(extras)} extra stops) "
+                    f"— freeing {deficit} sh from extras")
+        for q, oid in sorted(extras, reverse=True):
+            if deficit <= 0:
+                break
+            take = min(q, deficit)
+            kind = 'cov' if oid in self._coverage_placed_ids.get(symbol, ()) else 'extra'
+            reg = self._coverage_placed_ids if kind == 'cov' else self._extra_reg()
+            try:
+                if take == q:
+                    client.cancel_order(oid)
+                    reg.get(symbol, set()).discard(oid)
+                    shrunk.append((kind, oid, q, True))
+                    logger.warning(f"StopMonitor: scale-out: {symbol} extra stop {oid[:8]} cancelled — {q} sh "
+                                   f"protected by the in-engine stop only until the runner is re-covered")
+                else:
+                    res = client.replace_order_qty(oid, q - take)
+                    new_id = (res or {}).get('id') or oid
+                    reg.setdefault(symbol, set()).discard(oid)
+                    reg[symbol].add(new_id)
+                    shrunk.append((kind, new_id, q, False))
+                    logger.info(f"StopMonitor: {symbol} scale-out shrank extra stop {oid[:8]} -> "
+                                f"{new_id[:8]} qty={q - take}")
+            except Exception as e:
+                watch.scale_fail_count += 1
+                logger.warning(f"StopMonitor: {symbol} scale-out extra stop {oid[:8]} shrink failed: {e} — "
+                               f"skipping scale this cycle (attempt {watch.scale_fail_count}/{_SCALE_MAX_FAILS})")
+                self._restore_scale_legs(symbol, watch, client, [], shrunk)
+                if watch.scale_fail_count >= _SCALE_MAX_FAILS:
+                    logger.error(f"StopMonitor: {symbol} scale-out DISARMED after {watch.scale_fail_count} "
+                                 f"consecutive failures (last: {e}) — in-engine stop still protects the position")
+                    watch.scale_qty = 0
+                return False
+            deficit -= take
+        return True
+
     def _scale_submit_core(self, symbol: str, watch: WatchEntry) -> bool:
         """Synchronous scale submission: resize safety legs to runner qty,
         then submit an INDEPENDENT limit sell for the scale qty (P0-5.5 —
@@ -2344,6 +2457,9 @@ class StopMonitor:
             watch.scale_qty = 0
             return False
         resized: list = []   # [(attr_name, original_id)] successfully resized
+        shrunk: list = []    # extra stops shrunk / cancelled: (kind, id, original_qty, cancelled)
+        if not self._scale_free_extras(symbol, watch, client, _broker_qty, shrunk):
+            return False
         for attr in ('sl_leg_id', 'tp_leg_id'):
             leg_id = getattr(watch, attr, '')
             if not leg_id:
@@ -2384,7 +2500,7 @@ class StopMonitor:
                     f"cycle (attempt {watch.scale_fail_count}/3; never strand shares)"
                 )
                 # Roll back any leg already resized before this failure.
-                self._restore_scale_legs(symbol, watch, client, resized)
+                self._restore_scale_legs(symbol, watch, client, resized, shrunk)
                 if watch.scale_fail_count >= _SCALE_MAX_FAILS:
                     logger.error(
                         f"StopMonitor: {symbol} scale-out DISARMED after "
@@ -2409,7 +2525,7 @@ class StopMonitor:
                 f"compensating: restoring safety-leg qty to {watch.shares} "
                 f"(P0-5.2)"
             )
-            self._restore_scale_legs(symbol, watch, client, resized)
+            self._restore_scale_legs(symbol, watch, client, resized, shrunk)
             watch.scale_fail_count += 1   # D1: submit failures count like resize failures
             if watch.scale_fail_count >= _SCALE_MAX_FAILS:
                 logger.error(
@@ -2429,12 +2545,31 @@ class StopMonitor:
         return True
 
     def _restore_scale_legs(self, symbol: str, watch: WatchEntry, client,
-                            resized: list) -> None:
+                            resized: list, shrunk: Optional[list] = None) -> None:
         """P0-5.2 compensation: put successfully-resized legs back to full
         position qty after a downstream failure. Every failure path logs —
         a leg left at runner qty under-covers the position (the client-side
         stop still covers the WHOLE position, so this only degrades the
-        crash safety net, loudly)."""
+        crash safety net, loudly).
+
+        `shrunk` (2026-12-04): extra stops shrunk/cancelled by _scale_free_extras are put back --
+        re-replaced to the recorded qty, or re-placed as a stop at watch.stop_price when cancelled."""
+        for kind, cur_id, orig_qty, cancelled in (shrunk or []):
+            reg = self._coverage_placed_ids if kind == 'cov' else self._extra_reg()
+            try:
+                if cancelled:
+                    res = client.submit_stop_sell_order(symbol, orig_qty, watch.stop_price)
+                else:
+                    res = client.replace_order_qty(cur_id, orig_qty)
+                new_id = (res or {}).get('id') or ''
+                if new_id:
+                    reg.get(symbol, set()).discard(cur_id)
+                    reg.setdefault(symbol, set()).add(new_id)
+                logger.warning(f"StopMonitor: {symbol} scale-out compensation — extra stop restored to "
+                               f"qty={orig_qty} (id {new_id[:8] or '?'})")
+            except Exception as e:
+                logger.error(f"StopMonitor: {symbol} scale-out compensation FAILED for extra stop "
+                             f"{cur_id[:8]}: {e} — {orig_qty}sh uncovered until exit coverage repairs")
         for attr, _orig_id in resized:
             cur_id = getattr(watch, attr, '')
             if not cur_id:
