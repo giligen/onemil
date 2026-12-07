@@ -21,6 +21,12 @@ GraniteShares / T-REX / Leverage Shares / new Direxion) get family + direction f
 Static lists stay authoritative. Env `ORB_NAME_FAMILIES=0` disables the name path (research A/B only).
 Spec: docs/orb_wrapper_family_from_name_20261204.md.
 
+2026-12-07 two-tier rule (docs/orb_name_dedup_parity_20261207.md): FAMILY = static FAMILIES, else name-derived, in
+BOTH this module and the BT (`study_orb_correlation_filter` imports the static lists from here). SUPER-GROUP = the
+static LEVERAGED_SHORT_ALL / LEVERAGED_LONG_ALL ONLY; the name-derived direction joins the super-group only when
+`set_name_super_group(True)` (orb.yaml dedup.name_super_group) or env ORB_NAME_SUPER_GROUP=1 — default OFF, because on
+12/07 it collapsed 16 inverse wrappers into one lev_short slot (no BT evidence for that rule).
+
 Validated 2026-04-18 through defended pipeline backtest.
 """
 from __future__ import annotations
@@ -207,6 +213,21 @@ def wrapper_family_from_name(symbol: str, name: Optional[str]) -> Tuple[Optional
     return fam, group
 
 
+_NAME_SUPER_GROUP = False
+
+
+def set_name_super_group(flag: bool) -> None:
+    """Switch the name-derived super-group on/off (live engine sets it from orb.yaml dedup.name_super_group)."""
+    global _NAME_SUPER_GROUP
+    _NAME_SUPER_GROUP = bool(flag)
+
+
+def name_super_group_on() -> bool:
+    """True when name-derived direction may join a super-group. Default OFF: on 2026-12-07 it put every 2026
+    single-stock inverse wrapper in `lev_short` and left the production book empty (one slot for 16 names)."""
+    return _NAME_SUPER_GROUP or os.environ.get('ORB_NAME_SUPER_GROUP') == '1'
+
+
 def _name_path_on() -> bool:
     """False when env ORB_NAME_FAMILIES=0 (research A/B toggle)."""
     return os.environ.get('ORB_NAME_FAMILIES', '1') != '0'
@@ -242,7 +263,7 @@ def symbol_super_group(symbol: str) -> Optional[str]:
         return 'lev_short'
     if symbol in _LEV_LONG_SET:
         return 'lev_long'
-    if _name_path_on():
+    if _name_path_on() and name_super_group_on():
         return wrapper_family_from_name(symbol, asset_name(symbol))[1]
     return None
 

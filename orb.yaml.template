@@ -327,6 +327,10 @@ ranking:
 dedup:
   by_family: true
   by_super_group: true
+  # 12/07 incident: name-derived direction put every 2026 inverse wrapper in lev_short and left ONE slot for 16 names.
+  # false = super-group from the static lists only (parity with the BT). A/B in the BT (ORB_NAME_SUPER_GROUP=1)
+  # before ever switching this on.
+  name_super_group: false
 
 # Sizing — risk-parity within per-position cap.
 sizing:

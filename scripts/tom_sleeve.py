@@ -847,7 +847,7 @@ def run(alpaca_client: AlpacaClient, notifier: Optional[TelegramNotifier], now_u
                    f"id={result['id']} status={result['status']}" + (" — override entry (owner 12/04)" if entry_dev else ''))
             notify(notifier, msg)
             lines.append(msg)
-        for sym, info in _unreentered_entries(ledger_rows, today).items():
+        for sym, info in _unreentered_entries(read_ledger(ledger_path), today).items():
             logger.warning(f"tom_sleeve: {sym} entry owed since {info} was NOT re-entered (entry window gone)")
     # Exit leg: today's exit session targets (all held) plus any exit owed from an earlier session.
     targets: Dict[str, Dict] = {}
@@ -878,12 +878,19 @@ def run(alpaca_client: AlpacaClient, notifier: Optional[TelegramNotifier], now_u
 
 
 def _unreentered_entries(ledger_rows: List[Dict], today: date) -> Dict[str, str]:
-    """Earlier-session entries that resolved unfilled and were never replaced (symbol -> date)."""
+    """Earlier-session entries that resolved unfilled and were never replaced (symbol -> date).
+    A symbol with an `entry` row dated `today` (the override / re-entry just submitted) is satisfied, not owed."""
     held = open_tom_symbols(ledger_rows)
+    entered_today = {r['symbol'] for r in ledger_rows if r.get('action') == 'entry' and _to_date(r['date']) == today}
     out = {}
     for r in ledger_rows:
         if (r.get('action') == 'entry_fillcheck' and r.get('status') != 'filled'
-                and r['symbol'] not in held and _to_date(r['date']) < today):
+                and _to_date(r['date']) < today):
+            if r['symbol'] in entered_today:
+                logger.info(f"tom_sleeve: owed entry for {r['symbol']} satisfied by today's entry")
+                continue
+            if r['symbol'] in held:
+                continue
             if (today - _to_date(r['date'])).days > UNREENTERED_MAX_AGE_DAYS:
                 logger.debug(f"tom_sleeve: {r['symbol']} entry owed since {r['date']} is older than "
                              f"{UNREENTERED_MAX_AGE_DAYS} days — dead, not reported")

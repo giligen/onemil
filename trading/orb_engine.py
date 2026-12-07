@@ -38,6 +38,7 @@ import pandas as pd
 from trading.buy_stop_guard import (
     BuyStopAction, BuyStopDecision, evaluate_buy_stop,
 )
+from trading import orb_correlation
 from trading.orb_correlation import (asset_name, dedup_candidates, dedup_dropped, register_asset_name,
                                      symbol_family, symbol_super_group, wrapper_family_from_name)
 from trading.orb_gap_gate import resolve_gap_input, gap_input_needs_today_open
@@ -734,6 +735,12 @@ class ORBEngine:
 
         self.dedup_by_family = bool(dedup_cfg.get('by_family', True))
         self.dedup_by_super_group = bool(dedup_cfg.get('by_super_group', True))
+        # 12/07: name-derived super-group is a NEW rule with no BT evidence — default OFF (spec orb_name_dedup_parity).
+        self.dedup_name_super_group = bool(dedup_cfg.get('name_super_group', False))
+        orb_correlation.set_name_super_group(self.dedup_name_super_group)
+        logger.info(f"[ORB] dedup rule: by_family={self.dedup_by_family} by_super_group={self.dedup_by_super_group} "
+                    f"name_super_group={self.dedup_name_super_group} (name-derived families ON, name-derived "
+                    f"super-group {'ON' if self.dedup_name_super_group else 'OFF — static lists only'})")
 
         self.skip_if_any_strategy_has_symbol = bool(
             conflict_cfg.get('skip_if_any_strategy_has_symbol', True))
@@ -982,6 +989,7 @@ class ORBEngine:
         self._sweep_last_pass_mono = 0.0           # monotonic time of the last pass end
         self._sweep_initial_missing: List[str] = []  # rangeless at the first pass today
         self._sweep_classes_today: Dict[str, str] = {}  # sym -> no_bars/short_window_interior_gap/short_window_trailing/no_open_bar
+        self._standin_skip_logged: Set[str] = set()  # symbols whose 'stand-in not ranked' INFO fired today
         self._sweep_degraded_alarmed_today = False  # the ERROR fires once per day
 
         # Planner (stateless, built once)
@@ -6037,7 +6045,11 @@ class ORBEngine:
             if klass in ('short_window_interior_gap', 'no_open_bar'):
                 # The BT has no row for a name without five opening bars: no slot.
                 if log:
-                    logger.info(
+                    # INFO once per symbol per day (12/07: 42 repeats, one per grace tick); later ticks DEBUG.
+                    lvl = logging.DEBUG if sym in self._standin_skip_logged else logging.INFO
+                    self._standin_skip_logged.add(sym)
+                    logger.log(
+                        lvl,
                         f"ORB: GRACE stand-in {sym} not ranked — {klass}: the BT has "
                         f"no row for a name without five opening bars")
                 continue
@@ -8792,6 +8804,7 @@ class ORBEngine:
         self._sweep_last_pass_mono = 0.0           # monotonic time of the last pass end
         self._sweep_initial_missing: List[str] = []  # rangeless at the first pass today
         self._sweep_classes_today: Dict[str, str] = {}  # sym -> no_bars/short_window_interior_gap/short_window_trailing/no_open_bar
+        self._standin_skip_logged = set()
         self._sweep_degraded_alarmed_today = False  # the ERROR fires once per day
         self._pdr_vetoed_today = set()
         self._first_submit_latency_logged = False

@@ -64,69 +64,14 @@ PER_QUINTILE_MAX_MULT = {'Q1': 3.0, 'Q2': 3.0, 'Q3': 3.0, 'Q4': 3.0, 'Q5': 1.5}
 #     both = arbitrage-style; take only one.)
 #   - Sector clusters (crypto miners, quantum names) → correlation 0.6-0.85
 #
-FAMILIES: Dict[str, List[str]] = {
-    # Tesla-related leveraged ETFs — all move on TSLA
-    'tsla_leveraged': ['TSL', 'TSLL', 'TSLR', 'TSLT', 'TSLG', 'TSLS', 'TSLZ', 'TSLQ'],
-    # MicroStrategy-related leveraged ETFs
-    'mstr_leveraged': ['MSTU', 'MSTX', 'MSTZ', 'SMST', 'MSTP', 'MSTW', 'MSTY', 'FMST'],
-    # NVDA-related leveraged ETFs
-    'nvda_leveraged': ['NVD', 'NVDD', 'NVDQ', 'NVDS', 'NVDX', 'NVDL', 'NVDU'],
-    # VIX / volatility products (all surge on vol spikes)
-    'volatility': ['UVXY', 'VXX', 'VIXY', 'SVIX', 'SVXY', 'VMIN', 'VXZ'],
-    # SPY leveraged ETFs
-    'spy_leveraged': ['SPXL', 'UPRO', 'SPXS', 'SPXU', 'SPDN', 'SH'],
-    # QQQ leveraged ETFs
-    'qqq_leveraged': ['TQQQ', 'QLD', 'SQQQ', 'PSQ', 'QID'],
-    # Semiconductor leveraged ETFs
-    'semi_leveraged': ['SOXL', 'SOXS', 'USD', 'SSG', 'MSOX'],
-    # Ethereum / crypto leveraged ETFs
-    'eth_leveraged': ['ETHT', 'ETHU', 'ETHD', 'ETHL'],
-    # Bitcoin leveraged ETFs (ETFs only — keep pure BTC miners separate)
-    'btc_leveraged': ['BITU', 'BITX', 'BITI'],
-    # Bitcoin miners — highly correlated with BTC price
-    'btc_miners': ['MARA', 'RIOT', 'CLSK', 'WULF', 'CIFR', 'BTDR', 'HUT', 'BITF',
-                   'CORZ', 'IREN', 'HIVE', 'CAN', 'BTCS', 'GREE'],
-    # Quantum computing names — move as pack on quantum news
-    'quantum': ['RGTI', 'QBTS', 'IONQ', 'QUBT', 'QMCO', 'QBTSW', 'RGTIW'],
-    # Fintech / crypto small-caps that trade on crypto sentiment
-    'crypto_fintech': ['COIN', 'HOOD', 'BKKT', 'BTBT', 'MSTR'],
-    # EV and flying car / robotaxi
-    'ev_aerial': ['ACHR', 'EVTL', 'JOBY', 'EH', 'BLDE', 'RKLB'],
-    # China small-caps that gap together on China news
-    'china_smallcap': ['NVNI', 'IREX', 'PTIR', 'SIDU', 'JFIN', 'KC'],
-}
+# One source of truth with the live engine (2026-12-07, docs/orb_name_dedup_parity_20261207.md): the static lists live
+# in trading.orb_correlation; the names stay here so every study script keeps working.
+from trading.orb_correlation import FAMILIES, LEVERAGED_SHORT_ALL, LEVERAGED_LONG_ALL  # noqa: E402
+import trading.orb_correlation as _live  # noqa: E402
 
 # =========================================================================
-# DIRECTIONAL SUPER-GROUPS — cross-underlying correlation.
-# When broad market reverses, ALL leveraged_short names lose together (even
-# across different underlyings). These caused the 3/6, 3/18, 3/19 blow-ups.
+# DIRECTIONAL SUPER-GROUPS — static lists only (3/6, 3/18, 3/19 blow-ups); see trading/orb_correlation.py
 # =========================================================================
-LEVERAGED_SHORT_ALL = [
-    'UVXY', 'VXX', 'VIXY',  # long vol = short market
-    'TSLZ', 'TSLS', 'TSLQ',  # short TSLA
-    'MSTZ', 'SMST',          # short MSTR
-    'NVD', 'NVDD', 'NVDQ', 'NVDS',  # short NVDA
-    'SOXS', 'SSG', 'MSOX',   # short semi
-    'SQQQ', 'PSQ', 'QID',    # short QQQ
-    'SPXS', 'SPXU', 'SPDN', 'SH',  # short SPY
-    'BITI',                  # short BTC
-    'ETHD',                  # short ETH
-    'LABD',                  # short biotech
-]
-
-LEVERAGED_LONG_ALL = [
-    'SVIX', 'SVXY', 'VMIN',  # short vol = long market
-    'TSLL', 'TSLT', 'TSLR', 'TSLG',  # long TSLA
-    'MSTU', 'MSTX',          # long MSTR
-    'NVDL', 'NVDU', 'NVDX',  # long NVDA
-    'SOXL', 'USD',           # long semi
-    'TQQQ', 'QLD',           # long QQQ
-    'SPXL', 'UPRO',          # long SPY
-    'BITU', 'BITX',          # long BTC
-    'ETHT', 'ETHU', 'ETHL',  # long ETH
-    'LABU',                  # long biotech
-]
-
 LEV_SHORT_SET = set(LEVERAGED_SHORT_ALL)
 LEV_LONG_SET = set(LEVERAGED_LONG_ALL)
 
@@ -138,16 +83,18 @@ for fam, syms in FAMILIES.items():
 
 
 def symbol_family(symbol: str) -> Optional[str]:
-    return SYM_TO_FAMILY.get(symbol)
+    """Static family first, else the live module's name-derived family (parity by construction with the live engine)."""
+    return SYM_TO_FAMILY.get(symbol) or _live.symbol_family(symbol)
 
 
 def symbol_super_group(symbol: str) -> Optional[str]:
-    """Directional super-group: lev_short / lev_long. Returns None for non-ETFs."""
+    """Directional super-group: lev_short / lev_long. Own static sets first, else the live module (which adds the
+    name-derived direction only when ORB_NAME_SUPER_GROUP=1 / name_super_group is on) — parity with the live engine."""
     if symbol in LEV_SHORT_SET:
         return 'lev_short'
     if symbol in LEV_LONG_SET:
         return 'lev_long'
-    return None
+    return _live.symbol_super_group(symbol)
 
 
 # =========================================================================

@@ -40,6 +40,8 @@ def names(monkeypatch):
     m = dict(NAMES)
     monkeypatch.setattr(oc, '_ASSET_NAMES', m)
     monkeypatch.delenv('ORB_NAME_FAMILIES', raising=False)
+    # 12/07: the name-derived super-group is default OFF; these 12/04 tests pin the rule with the switch ON.
+    monkeypatch.setattr(oc, '_NAME_SUPER_GROUP', True)
     return m
 
 

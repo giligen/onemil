@@ -51,3 +51,9 @@ per the user-level cascade policy and end with the Models: line.
 * owner 2026-11-24 00:13 ET: "turn back on the sleeve you put down, force it" after the 11/23 drawdown-rail liquidation
 * state_live.json re-based (equity_start/peak 10000 → 7058.95, pause cleared), crontab live lines `--equity-start 7059`
 * runs `scripts/momentum_sleeve.py --live --submit --skip-fetch --force --equity-start 7059`, reports fills; auto-deletes
+
+## 4. Job history 2026-12-04 .. 2026-12-07
+* Watch job re-armed 2026-12-07 21:1x UTC as id 3497f61e (same cron `3,18,33,48 14-21 * * 1-5`, same prompt; expires ~2026-12-14 — re-arm Saturday 12/12).
+* GAPSHORT nightly 491e0dda (22:07 UTC weekdays) armed 2026-12-03 — expires ~2026-12-10; re-arm Saturday 12/12 together with the watch.
+* One-shots run: 2026-12-04 23:05 UTC post-close (six commits 20fbcf4 ba841d3 872533e 633c5be 59b1e81 464cd1b; full suite 6244); 2026-12-07 21:08 UTC post-close (id a991ea01: ORB name-dedup parity — spec docs/orb_name_dedup_parity_20261207.md).
+* Crontab (onemil) 2026-12-07: `scripts/refresh_asset_names.py` moved 22:20 → 21:12 UTC so the 21:30 nightly BT reads today's listings.
