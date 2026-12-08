@@ -45,7 +45,10 @@ LEDGER_COLUMNS = ["date", "time_utc", "symbol", "prev_close", "pm_price", "gap_p
                   "locate_status", "fee_per_share", "fee_bp_of_price", "available_qty"]
 SCORED_COLUMNS = LEDGER_COLUMNS + ["open", "close", "high", "low", "fade_bp"]
 _last_asset_get = 0.0  # monotonic time of the last per-symbol asset GET
-_ERR_CODES = {"easy_to_borrow": "etb", "threshold_security": "threshold", "symbol_not_found": "not_found"}
+# Alpaca locate error codes -> ledger locate_status. "quote_unavailable" (seen 2026-12-08 CWVX/SNXX/CRDU: the desk has
+# no quote for the name) is advisory only: like "error" it never excludes a pick, the broker decides at submit.
+_ERR_CODES = {"easy_to_borrow": "etb", "threshold_security": "threshold", "symbol_not_found": "not_found",
+              "quote_unavailable": "unavailable"}
 
 
 def gap_pct(prev_close: float, price: float):

@@ -327,3 +327,19 @@ def test_repair_borrow_main_integration(fast, monkeypatch, tmp_path):
     assert got == {("2026-11-23", "A"): "easy_to_borrow", ("2026-11-23", "B"): "hard_to_borrow",
                    ("2026-11-23", "C"): "easy_to_borrow", ("2026-11-20", "D"): "error"}
     assert list(csv.DictReader(p.open()).fieldnames) == ll.LEDGER_COLUMNS
+
+
+def test_parse_locate_response_quote_unavailable_is_known(caplog):
+    """2026-12-08: Alpaca returned code quote_unavailable for CWVX/SNXX/CRDU; it maps to 'unavailable' without the
+    unrecognised-code WARNING, while a truly unknown code still warns and reads 'error'."""
+    import logging
+    payload = {"quotes": [], "errors": [
+        {"code": "quote_unavailable", "message": "locate quote is unavailable for this symbol", "symbol": "CWVX"},
+        {"code": "weird", "message": "?", "symbol": "WNW"},
+    ]}
+    with caplog.at_level(logging.WARNING, logger="locate_ledger"):
+        out = ll.parse_locate_response(payload)
+    assert out["CWVX"]["locate_status"] == "unavailable"
+    assert out["WNW"]["locate_status"] == "error"
+    warned = [r.getMessage() for r in caplog.records if "unrecognised error code" in r.getMessage()]
+    assert len(warned) == 1 and "WNW" in warned[0] and "CWVX" not in warned[0]
