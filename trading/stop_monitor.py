@@ -68,6 +68,28 @@ _SCALE_MAX_FAILS = 3                   # consecutive scale failures before the s
 RECONNECT_DELAY_SECONDS = 60.0  # 60s between retries — stop triggering Alpaca's rate limiter
 MAX_RECONNECT_ATTEMPTS = 60     # 60 × 60s = 1 hour of retrying before giving up
 
+# 2026-12-08 FTNT: a 1-share off-exchange print 8.8 % below the NBBO triggered a stop. A print more than
+# PRINT_SANITY_BPS through a quote no older than PRINT_SANITY_QUOTE_MAX_AGE_S is ignored by the stop check
+# and the ratchet. Spec: docs/stop_monitor_print_sanity_20261208.md.
+PRINT_SANITY_BPS = 100
+PRINT_SANITY_QUOTE_MAX_AGE_S = 2.0
+
+
+def implausible_print(price: float, bid: float, ask: float, quote_ts: float, now: float,
+                      bps: float = PRINT_SANITY_BPS,
+                      max_age_s: float = PRINT_SANITY_QUOTE_MAX_AGE_S) -> Optional[float]:
+    """Return the print's deviation in bps (negative below the bid, positive above the ask) when it lies
+    more than `bps` through a fresh quote, else None. A missing (bid <= 0, ts <= 0) or stale quote returns
+    None: fail-open, a stalled quote feed must never disarm the stop."""
+    if bid <= 0 or ask <= 0 or quote_ts <= 0 or (now - quote_ts) > max_age_s:
+        return None
+    edge = bps / 10000.0
+    if price < bid * (1 - edge):
+        return (price / bid - 1) * 10000.0
+    if price > ask * (1 + edge):
+        return (price / ask - 1) * 10000.0
+    return None
+
 
 @dataclass
 class WatchEntry:
@@ -112,6 +134,8 @@ class WatchEntry:
     latest_bid_size: int = 0
     latest_ask_size: int = 0
     latest_quote_ts: float = 0.0
+    # Count of implausible trade prints ignored for this watch (print-sanity guard, 2026-12-08)
+    implausible_prints: int = 0
     # OFI (Order Flow Imbalance) — rolling sum over last 20 quote ticks
     # Negative = selling pressure, positive = buying pressure
     ofi_cumulative: float = 0.0
@@ -698,6 +722,7 @@ class StopMonitor:
         self._exit_coverage_enabled = bool(exit_coverage_enabled)
         self._coverage_thread: Optional[threading.Thread] = None
         self._coverage_last_repair: Dict[str, float] = {}
+        self._implausible_print_warned: Dict[str, float] = {}   # symbol -> last WARNING ts (60 s rate limit)
         self._coverage_warned: set = set()
         # 2026-11-11 AXSM: a force close in flight must not race the coverage repair.
         self._closing_marks: Dict[str, tuple] = {}          # symbol -> (strategy, marked_at epoch s)
@@ -4066,6 +4091,20 @@ class StopMonitor:
             watch = self._watches.get(symbol)
 
         if watch is None:
+            return
+
+        # Print-sanity guard (2026-12-08 FTNT): ignore a print far through a fresh NBBO.
+        dev_bps = implausible_print(price, watch.latest_bid, watch.latest_ask, watch.latest_quote_ts, now)
+        if dev_bps is not None:
+            watch.implausible_prints += 1
+            if now - self._implausible_print_warned.get(symbol, 0.0) >= 60.0:
+                self._implausible_print_warned[symbol] = now
+                logger.warning(
+                    f"StopMonitor: {symbol} IMPLAUSIBLE PRINT ${price:.2f} ignored — "
+                    f"NBBO ${watch.latest_bid:.2f}/${watch.latest_ask:.2f} ({dev_bps:+.0f} bps vs bid/ask, "
+                    f"quote age {int((now - watch.latest_quote_ts) * 1000)} ms); "
+                    f"stop ${watch.stop_price:.2f} not evaluated on it"
+                )
             return
 
         # Entry-bar skip (ORB BT parity): tick is within the entry bar — don't
