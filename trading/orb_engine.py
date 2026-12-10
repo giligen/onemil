@@ -9484,6 +9484,7 @@ class ORBEngine:
         Closes the gap where the async TradingStream watcher misses sell-fill
         events, leaving phantom-open DB rows (ASTX 5/6, NVOX 5/1, CRML 5/4).
         Idempotent: rows that already have exit_price are skipped.
+        A verified, booked close also pops the symbol from self.open_positions.
         """
         if not symbols:
             return
@@ -9614,6 +9615,12 @@ class ORBEngine:
                     f"[ORB] FORCE_CLOSE {sym} "
                     f"reason={ExitReason.FORCE_CLOSE.value} px={exit_price:.4f}"
                 )
+                # 2026-12-10 (RAMZ): the close is verified and booked, so the registry must
+                # forget the symbol (every other booking path does) — else Phase 1b logs a
+                # false 'state mismatch' WARNING on the next pass.
+                self.open_positions.pop(sym, None)
+                logger.info(
+                    f"ORB FC SYNC: {sym} removed from the engine registry (close verified)")
             except Exception as e:
                 logger.warning(f"FC DB SYNC {sym}: db update failed: {e}")
 
