@@ -1943,7 +1943,10 @@ class ORBEngine:
                   'no_open_bar': 0}
 
         def _ingest_batch(sym_list, bars_map):
-            """Apply fetched bars; caller holds `_lock` (or owns the engine)."""
+            """Apply fetched bars; caller holds `_lock` (or owns the engine).
+            The sweep clock (`datetime.now`) is captured once per batch for the
+            overdue-minute bound of `_classify_rangeless`."""
+            batch_now = datetime.now(timezone.utc)
             for sym in sym_list:
                 bars = bars_map.get(sym)
                 if bars is None or bars.empty:
@@ -1969,13 +1972,17 @@ class ORBEngine:
                     else:
                         # Bars present but the 5-bar range did not complete:
                         # count WHY instead of silently continuing.
-                        why = _classify_rangeless(b)
+                        why = _classify_rangeless(b, now=batch_now)
                         counts[why] += 1
                         if (why == 'short_window_interior_gap'
                                 and self._sweep_classes_today.get(sym) != why):
+                            by_bars = _interior_missing_minutes(b)
+                            miss_ts = _interior_missing_minutes(b, now=batch_now)
                             miss = ','.join(
                                 t.tz_convert('America/New_York').strftime('%H:%M')
-                                for t in _interior_missing_minutes(b))
+                                for t in miss_ts)
+                            if len(miss_ts) > len(by_bars):
+                                miss += ' (overdue by the clock)'
                             logger.info(
                                 f"ORB: {sym} opening range can never complete — "
                                 f"minute(s) {miss} inside the 09:30-09:34 window never "
@@ -9704,32 +9711,51 @@ class ORBEngine:
 # Module-level helpers
 # ---------------------------------------------------------------------------
 
-def _interior_missing_minutes(bars_df: pd.DataFrame, range_minutes: int = 5) -> List[pd.Timestamp]:
-    """Opening-window minutes (UTC stamps) that never printed although a LATER bar
-    was fetched. Empty when there is no open bar or only trailing minutes are
-    missing. Such a minute can never be filled: the BT (`len(range_bars) <
-    RANGE_MINUTES` -> no row) drops the name (2026-12-04, NSLR 11/24, LINC 12/01)."""
+# Alpaca consolidated minute bars publish within a few seconds of the minute close;
+# 60 s is ~10x the observed lag and still leaves the 09:34 bar "trailing" at the
+# 09:35:05 preplace and the 09:35:25 final (docs/orb_standin_overdue_minutes_20261211.md).
+OPENING_BAR_OVERDUE_S = 60
+
+
+def _interior_missing_minutes(bars_df: pd.DataFrame, range_minutes: int = 5,
+                              now: Optional[datetime] = None) -> List[pd.Timestamp]:
+    """Opening-window minutes (UTC stamps) provably missing: never printed although
+    EITHER a LATER bar was fetched OR (when `now` is given) the minute's bar closed
+    at least OPENING_BAR_OVERDUE_S seconds ago and is still absent. Empty when there
+    is no open bar or only recent trailing minutes are missing. Such a minute can
+    never be filled: the BT (`len(range_bars) < RANGE_MINUTES` -> no row) drops the
+    name (2026-12-04, NSLR 11/24, LINC 12/01; clock bound 12/11 YHGJ). `now=None`
+    keeps the bars-only rule."""
     open_ts = _first_session_open_ts_utc(bars_df)
     if open_ts is None:
         return []
     ts = pd.to_datetime(bars_df['timestamp'], utc=True, errors='coerce').dropna()
     latest = ts.max()
     have = set(ts)
+    now_ts = None
+    if now is not None:
+        now_ts = pd.Timestamp(now)
+        now_ts = now_ts.tz_localize('UTC') if now_ts.tzinfo is None else now_ts.tz_convert('UTC')
     return [t for t in (open_ts + timedelta(minutes=i) for i in range(range_minutes))
-            if t < latest and t not in have]
+            if t not in have and (
+                t < latest or (now_ts is not None
+                               and (now_ts - (t + timedelta(minutes=1))).total_seconds()
+                               >= OPENING_BAR_OVERDUE_S))]
 
 
-def _classify_rangeless(bars_df: pd.DataFrame) -> str:
+def _classify_rangeless(bars_df: pd.DataFrame, now: Optional[datetime] = None) -> str:
     """Why did non-empty sweep bars not complete a range? Returns
     'no_open_bar' (no 09:30 session-open bar found),
     'short_window_interior_gap' (a minute strictly before the latest fetched bar
     is missing inside [open, +5 min): can never close, the BT has no row) or
     'short_window_trailing' (bars contiguous from the open, only the last
-    minute(s) missing: bar-consolidation lag, may still complete)."""
+    minute(s) missing: bar-consolidation lag, may still complete). A minute also
+    counts as provably missing when `now` is given and its bar closed >=
+    OPENING_BAR_OVERDUE_S ago (see `_interior_missing_minutes`)."""
     open_ts = _first_session_open_ts_utc(bars_df)
     if open_ts is None:
         return 'no_open_bar'
-    if _interior_missing_minutes(bars_df):
+    if _interior_missing_minutes(bars_df, now=now):
         return 'short_window_interior_gap'
     return 'short_window_trailing'
 
