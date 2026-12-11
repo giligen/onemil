@@ -193,7 +193,11 @@ class TestKillRailCancelRetried:
             calls['n'] += 1
             if calls['n'] == 1:
                 raise RuntimeError('timeout')
-            return {'id': o, 'status': 'accepted', 'filled_qty': 0, 'filled_avg_price': None}
+            # 2026-12-11 (docs/hod_cancel_confirm_terminal_20261211.md): a cancel is confirmed only by a TERMINAL
+            # status — the pre-cancel read on the retry still shows the resting order ('accepted'), the post-cancel
+            # read reports what the broker reports after a cancel: 'canceled'.
+            status = 'canceled' if hod_live_alpaca.cancel_order.called else 'accepted'
+            return {'id': o, 'status': status, 'filled_qty': 0, 'filled_avg_price': None}
         hod_live_alpaca.get_order.side_effect = get_order
         eng._enforce_kill_rails_on_resting()
         assert cand.live_order is not None and 'daily_kill' not in eng._rail_cancel_done      # nothing cancelled, NOT handled

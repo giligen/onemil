@@ -75,6 +75,12 @@ STRATEGY_NAME = 'hod_break'
 ET = ZoneInfo('America/New_York')
 _TERMINAL = ('canceled', 'cancelled', 'expired', 'rejected', 'done_for_day', 'suspended')
 _OPEN_STATUSES = ('filled', 'partially_filled', 'exit_pending_verification')
+# 2026-12-11 IREZ (docs/hod_cancel_confirm_terminal_20261211.md): a cancel is confirmed ONLY by a terminal broker
+# status. The Alpaca paper endpoint lands a cancel 0.2-3.0 s after the call (23 of 31 cancels measured on 12/11), and
+# the order can still fill while it is pending_cancel; poll every STEP for at most MAX before holding tracking.
+CANCEL_CONFIRM_MAX_S = 3.0
+CANCEL_CONFIRM_STEP_S = 0.25
+_CANCEL_TERMINAL = ('canceled', 'cancelled', 'expired', 'rejected', 'filled', 'done_for_day')
 
 
 STALE_DAYS = 7               # a symbol whose last daily bar is older than this is dead/halted/delisted: not streamed, not admitted
@@ -1963,7 +1969,10 @@ class HodBreakEngine:
         exit legs and no registry entry. Fix: GET-before (skip the cancel entirely if the order already shows a
         fill) AND GET-after (whatever the cancel call returns, re-read the order and register any filled_qty
         before ever dropping tracking). Never raises; never drops tracking on an unknown (GET-failed) state — the
-        order is left ARMED and retried next tick rather than risking a silent orphan."""
+        order is left ARMED and retried next tick rather than risking a silent orphan.
+        2026-12-11 IREZ: 'cancelled' additionally requires a TERMINAL broker status — the post-cancel GET is polled
+        every CANCEL_CONFIRM_STEP_S for at most CANCEL_CONFIRM_MAX_S; on timeout tracking is HELD (`cancel_pending`)
+        and `_retry_pending_cancels` resolves it on later ticks."""
         lo = cand.live_order
         if lo is None:
             return
@@ -1977,28 +1986,57 @@ class HodBreakEngine:
                             f"({(pre or {}).get('filled_qty')} sh) before any cancel was sent ({reason}) — registering, not cancelling")
             self._on_live_fill(cand, lo, pre, str((pre or {}).get('status') or '').lower())
             return
+        post, post_status = pre, str((pre or {}).get('status') or '').lower()
         try:
             self.alpaca.cancel_order(lo['order_id'])
         except Exception as e:
             logger.error(f"{self.tag} {cand.symbol}: LIVE cancel call raised for {lo['order_id']} ({reason}): {e} — checking the order directly")
-        try:
-            post = self.alpaca.get_order(lo['order_id'])
-        except Exception as e:
-            logger.error(f"{self.tag} {cand.symbol}: post-cancel GET failed for {lo['order_id']} ({reason}): {e} — order left ARMED, retried next tick")
-            return
+        steps = max(1, int(round(CANCEL_CONFIRM_MAX_S / CANCEL_CONFIRM_STEP_S)))
+        for i in range(steps + 1):
+            try:
+                post = self.alpaca.get_order(lo['order_id'])
+            except Exception as e:
+                logger.error(f"{self.tag} {cand.symbol}: post-cancel GET failed for {lo['order_id']} ({reason}): {e} — order left ARMED, retried next tick")
+                return
+            post_status = str((post or {}).get('status') or '').lower()
+            if int((post or {}).get('filled_qty') or 0) > int(lo.get('booked_qty') or 0) or post_status in _CANCEL_TERMINAL:
+                break
+            if i < steps:
+                time.sleep(CANCEL_CONFIRM_STEP_S)
         if int((post or {}).get('filled_qty') or 0) > int(lo.get('booked_qty') or 0):
             logger.warning(f"{self.tag} {cand.symbol}: order {lo['order_id']} FILLED during the cancel "
                             f"({(post or {}).get('filled_qty')} sh, {reason}) — registering, not dropping")
-            self._on_live_fill(cand, lo, post, str((post or {}).get('status') or '').lower())
+            self._on_live_fill(cand, lo, post, post_status)
+            return
+        if post_status not in _CANCEL_TERMINAL:
+            # Budget exhausted with the order still non-terminal (pending_cancel can still fill): HOLD tracking, place
+            # no replacement, and let _retry_pending_cancels re-resolve it every tick.
+            first = 'cancel_pending' not in lo
+            lo.setdefault('cancel_pending', {'reason': reason, 'since': time.time()})
+            msg = (f"{self.tag} {cand.symbol}: cancel of {lo['order_id']} ({reason}) not confirmed after "
+                   f"{CANCEL_CONFIRM_MAX_S:.1f}s (status {post_status or 'unknown'}) — holding tracking, no replacement this bar, re-checked every tick")
+            if first:
+                logger.warning(msg)
+            else:
+                self._warn_throttled(f"cancel-pending-{cand.symbol}", msg)
             return
         logger.info(f"{self.tag} {cand.symbol}: LIVE order {lo['order_id']} cancelled ({reason})")
-        # 'cancelled' here is a confirmed fact, not an assumption: the GET above already proved filled_qty did
-        # not advance, so this arm genuinely got NO broker fill — the exact transient status string the broker
-        # reports post-cancel ('accepted' vs 'canceled' vs 'pending_cancel') is not the signal that matters.
+        # 'cancelled' is a confirmed fact: the broker reported a TERMINAL status and filled_qty did not advance.
         self._append_live_parity_row(cand, lo, broker_status='cancelled', reason=reason)
         cand.live_order = None
         self._live_cap_slots.discard(cand.symbol)
         self._persist_live_orders()
+
+    def _retry_pending_cancels(self) -> None:
+        """Re-resolve every held cancel (`live_order['cancel_pending']`, set by `_cancel_live_order` when the broker
+        never reached a terminal status inside the budget). Runs at the top of `_poll_live_fills` every tick; the
+        pre-GET in `_cancel_live_order` registers a fill, drops a terminal cancel, or holds again (WARNING throttled
+        to once / 60 s per symbol). Closes the unchanged-level hole where `_arm_live_order` returns early."""
+        for cand in list(self.candidates.values()):
+            lo = cand.live_order
+            cp = (lo or {}).get('cancel_pending')
+            if cp:
+                self._cancel_live_order(cand, str(cp.get('reason') or 'retry'))
 
     def _log_cap_once(self, sym: str, msg: str) -> None:
         """Dedup the 'LIVE cap reached' line to once per symbol per session at INFO (was a WARNING every bar
@@ -2084,7 +2122,8 @@ class HodBreakEngine:
         (snapshot_by_client_prefix), not per-order REST calls (API budget: stagger, never > ~100 calls/min from
         this engine). Alpaca's stop triggers on a CONSOLIDATED-TAPE print at/through the stop, NBBO-filtered;
         partial fills arrive as discrete trade_updates events with a CUMULATIVE filled_qty per order id, which is
-        exactly what `get_status`'s latest-known snapshot already carries."""
+        exactly what `get_status`'s latest-known snapshot already carries. Held cancels are retried first."""
+        self._retry_pending_cancels()
         if self.order_stream is None:
             logger.warning(f"{self.tag} no OrderStreamWatcher attached — LIVE fills cannot be detected this tick"); return
         try:
